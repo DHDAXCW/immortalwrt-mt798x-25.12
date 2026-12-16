@@ -142,7 +142,6 @@ define Device/bananapi_bpi-r4-pro
   DEVICE_DTS := mt7988a-bananapi-bpi-r4-pro
   DEVICE_DTS_CONFIG := config-mt7988a-bananapi-bpi-r4-pro
   $(call Device/bananapi_bpi-r4-pro-common)
-  SUPPORTED_DEVICES += bananapi,bpi-r4-pro-8x
 endef
 TARGET_DEVICES += bananapi_bpi-r4-pro
 
