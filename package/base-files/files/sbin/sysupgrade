@@ -425,6 +425,12 @@ else
 	export SAVE_CONFIG=0
 fi
 
+# A dry run only has an archive to validate when -f supplied one.
+if [ "$SAVE_CONFIG" -eq 1 ] && { [ $TEST -eq 0 ] || [ -n "$CONF_IMAGE" ]; } &&
+   type platform_check_backup >/dev/null 2>&1; then
+	platform_check_backup "$IMAGE" "$CONF_TAR" || exit 1
+fi
+
 if [ $TEST -eq 1 ]; then
 	exit 0
 fi
