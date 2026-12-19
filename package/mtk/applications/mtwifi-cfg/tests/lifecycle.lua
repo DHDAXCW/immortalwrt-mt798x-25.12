@@ -140,7 +140,7 @@ os.execute = function(cmd)
     elseif cmd:match("^ifconfig ") then
         local name, action = cmd:match("^ifconfig (%w+) (%w+)$")
         record(name .. "/" .. action)
-        if not devices[name] then return 1 end
+        if not devices[name] or faults.ifconfig == name .. "/" .. action then return 1 end
         devices[name] = math.abs(devices[name]) * (action == "up" and 1 or -1)
         if name == "rai0" and action == "up" then devices.rai1, devices.rai2 = -24, -25 end
     elseif cmd == "rmmod mt_wifi" then
@@ -294,6 +294,52 @@ test("never unload the driver if the active BSS state is unknown", function()
     local original = disk[target]
     assert(not setup(3) and disk[target] == original)
     for _, op in ipairs(calls) do assert(op ~= "unload") end
+end)
+
+test("stop a global shutdown on a failed secondary", function()
+    faults.flags = "rax0"
+    assert(not mtwifi_cfg_down())
+    expect("")
+    faults.flags, faults.ifconfig = nil, "rai0/down"
+    assert(not mtwifi_cfg_down())
+    expect("rax0/down rai0/down")
+    assert(devices.ra0 > 0)
+end)
+
+local function reload_primary()
+    local path = config .. "mt7990.b0.dat"
+    disk[path] = disk[path]:gsub("BssidNum=%d+", "BssidNum=1")
+    local original = disk[path]
+    local cfg = {device = "MT7990_1_1", config = {band = "2g", htmode = "EHT20",
+        country = "CN", channel = 6}, interfaces = {}}
+    for i = 0, 1 do
+        cfg.interfaces[tostring(i)] = {mtwifi_ifname = "ra" .. i,
+            config = {mode = "ap", ssid = "test" .. i, encryption = "none", mlo = false}}
+    end
+    assert(not mtwifi_cfg_setup(cfg) and disk[path] == original)
+    assert(devices.ra0 > 0)
+end
+
+test("rollback leaves the untouched primary and siblings running", function()
+    faults.flags = "rax0"
+    reload_primary()
+    expect("")
+    assert(devices.rai0 > 0 and devices.rax0 > 0)
+end)
+
+test("only recover a sibling already stopped before a later error", function()
+    faults.flags = "rai0"
+    reload_primary()
+    expect("rax0/down restart/MT7990_2")
+    assert(devices.rai0 > 0)
+end)
+
+test("a partially started target is still cleaned up", function()
+    faults.ifconfig = "rai1/up"
+    local original = disk[target]
+    assert(not setup(2) and disk[target] == original)
+    expect("rai0/down rai0/up rai1/up rai0/down")
+    assert(devices.rai0 < 0 and devices.ra0 > 0 and devices.rax0 > 0)
 end)
 
 for _, delay in ipairs({0, 3, 150, 151}) do

@@ -555,10 +555,6 @@ function mtwifi_down(devname, cfg)
 
     if not dev then return reset_vifs, false end
 
-    -- Closing and reopening the same netdev can preserve its ifindex.
-    local receipt = whnat_receipt(dev)
-    if receipt then os.remove(receipt) end
-    local ok = stop_dot1x(dev)
     local active = {}
     local entries = fs.dir("/sys/class/net")
     if not entries then return {}, false end
@@ -569,10 +565,16 @@ function mtwifi_down(devname, cfg)
                 active[#active + 1] = vif
             elseif not status and utils.exists("/sys/class/net/" .. vif) then
                 nixio.syslog("err", "mtwifi-cfg: cannot read interface flags for " .. vif)
-                ok = false
+                return {}, false
             end
         end
     end
+    -- Finish collecting the radio state before stopping its authenticator.
+    if not stop_dot1x(dev) then return {}, false end
+    -- Closing and reopening the same netdev can preserve its ifindex.
+    local receipt = whnat_receipt(dev)
+    if receipt then os.remove(receipt) end
+    local ok = true
     -- Restore in primary-first order. Close secondary BSS and station devices
     -- before their primary interface tears down shared driver resources.
     table.sort(active, function(a, b)
@@ -589,8 +591,8 @@ function mtwifi_down(devname, cfg)
             ok = false
         end
     end
-    if not cfg or devname == cfg.device then return {}, ok end
-    return reset_vifs, ok
+    if not cfg or devname == cfg.device then return {}, ok, #active > 0 end
+    return reset_vifs, ok, #active > 0
 end
 
 local function vendor_module_order()
@@ -646,11 +648,12 @@ function mtwifi_reinstall(restore, order)
     return true
 end
 
-local function restart_other_radios(current)
+local function restart_other_radios(current, affected)
     local cursor = uci.cursor()
     cursor:foreach("wireless", "wifi-device", function(section)
         local name = section[".name"]
-        if name ~= current and section.type == "mtwifi" and l1dat.devname_ridx[name] and
+        if name ~= current and (not affected or affected[name]) and
+            section.type == "mtwifi" and l1dat.devname_ridx[name] and
             tostring(section.disabled) ~= "1" and name:match("^[%w_]+$") then
             local request = cjson.encode({ device = name })
             local quoted = "'" .. request:gsub("'", "'\\''") .. "'"
@@ -1434,45 +1437,49 @@ function mtwifi_cfg_setup(argv)
     changes[profile].removed = removed_pp
     if not commit_profiles(changes) then return false end
     local is_dbdc = string.find(profile, "dbdc") ~= nil
-    local function recover()
-        local _, stopped = mtwifi_down(devname)
+    local function recover(start_attempted)
+        -- A failed sibling teardown can precede the target in reverse
+        -- order. Never close an untouched primary during rollback.
+        if start_attempted then
+            local _, stopped = mtwifi_down(devname)
+            if not stopped then nixio.syslog("err", "mtwifi-cfg: wireless cleanup failed") end
+        end
         if not restore_profile() then nixio.syslog("err", "mtwifi-cfg: profile recovery failed") end
-        if not stopped then nixio.syslog("err", "mtwifi-cfg: wireless cleanup failed") end
         return false
     end
 
-    if reinstall_wifidrv then
-        local radios = ordered_radios()
+    local function stop_radios(radios)
+        local affected, restore_vifs = {}, {}
         for i = #radios, 1, -1 do
-            local _, stopped = mtwifi_down(radios[i])
+            local name = radios[i]
+            local vifs, stopped, active = mtwifi_down(name, cfg)
+            if active then affected[name] = true end
             if not stopped then
-                recover()
-                restart_other_radios(devname)
-                return false
+                recover(false)
+                restart_other_radios(devname, affected)
+                return nil
             end
+            for _, vif in ipairs(vifs) do restore_vifs[#restore_vifs + 1] = vif end
         end
+        return restore_vifs
+    end
+
+    if reinstall_wifidrv then
+        if not stop_radios(ordered_radios()) then return false end
         if not mtwifi_reinstall(restore_profile, module_order) then
             restart_other_radios(devname)
             return false
         end
         local started = mtwifi_up(devname, cfg, nil, is_dbdc, { remaining = 150 })
-        if not started then recover() end
+        if not started then recover(true) end
         restart_other_radios(devname)
         if not started then return false end
     elseif is_dbdc and next(cfg_diff) ~= nil then
-        local restore_vifs = {}
         local siblings = ordered_radios(dev)
-        local stopped = true
-        for i = #siblings, 1, -1 do
-            local vifs, ok = mtwifi_down(siblings[i], cfg)
-            for _, vif in ipairs(vifs) do restore_vifs[#restore_vifs + 1] = vif end
-            if not ok then
-                stopped = false
-                break
-            end
-        end
-        local started = stopped and mtwifi_up(devname, cfg, nil, true)
-        if not started then recover() end
+        local restore_vifs = stop_radios(siblings)
+        if not restore_vifs then return false end
+        local started = mtwifi_up(devname, cfg, nil, true)
+        if not started then recover(true) end
         for _, name in ipairs(siblings) do
             if name ~= devname and not mtwifi_up(name, cfg, restore_vifs, true) then
                 nixio.syslog("err", "mtwifi-cfg: could not restore " .. name)
@@ -1481,19 +1488,20 @@ function mtwifi_cfg_setup(argv)
         if not started then return false end
     else
         local _, stopped = mtwifi_down(devname)
-        if not stopped or not mtwifi_up(devname, cfg, nil, is_dbdc) then return recover() end
+        if not stopped then return recover(false) end
+        if not mtwifi_up(devname, cfg, nil, is_dbdc) then return recover(true) end
     end
 
     if ownip then
         if not dev.main_ifname:match("^[%w_]+$") or not dev.ext_ifname:match("^[%w_]+$") or
             not command_ok("/usr/bin/8021xd -i " .. dev.main_ifname .. " -p " .. dev.ext_ifname .. " 9>&-") then
             nixio.syslog("err", "mtwifi-cfg: RADIUS authenticator failed to start")
-            return recover()
+            return recover(true)
         end
     end
     mtwifi_cfg_iwpriv_hook(cfg)
     if whnat and not whnat_apply(whnat, whnat_enabled) then
-        recover()
+        recover(true)
         local before = load_profile(whnat.path)
         if before and (before.WHNAT == "0" or before.WHNAT == "1") then whnat_apply(whnat, before.WHNAT) end
         return false
@@ -1507,13 +1515,12 @@ function mtwifi_cfg_down(devname)
         local _, stopped = mtwifi_down(devname)
         return stopped
     end
-    local ok = true
     local radios = ordered_radios()
     for i = #radios, 1, -1 do
         local _, stopped = mtwifi_down(radios[i])
-        if not stopped then ok = false end
+        if not stopped then return false end
     end
-    return ok
+    return true
 end
 
 local action = {
