@@ -100,7 +100,7 @@ drv_mtwifi_setup() {
 } 9>>"$LOCK_FILE"
 
 mtwifi_setup_locked() {
-	local dev="$1" main_ifname wait_file
+	local dev="$1" main_ifname wait_file result=0
 
 	json_add_string device "$dev"
 	main_ifname="$(l1util get "$dev" main_ifname)"
@@ -112,7 +112,8 @@ mtwifi_setup_locked() {
 				# The add event may have arrived while publishing the waiter.
 				if [ ! -d "/sys/class/net/$main_ifname" ]; then
 					wireless_setup_failed "MTWIFI_WAITING_FOR_NETDEVICE"
-					return 1
+					# Distinguish a pending PCI device from a config error.
+					return 76
 				fi
 			fi
 			rm -f "$wait_file"
@@ -130,7 +131,11 @@ mtwifi_setup_locked() {
 	APCLI_IDX=0
 	for_each_interface sta mtwifi_vif_sta_set_data
 
-	if ! json_dump | /sbin/mtwifi_cfg setup; then
+	json_dump | /sbin/mtwifi_cfg setup || result=$?
+	# An earlier band failed before this radio was touched. Do not turn
+	# netifd's normal cleanup into a second teardown of the live primary.
+	[ "$result" = 75 ] && return 75
+	if [ "$result" != 0 ]; then
 		wireless_setup_failed "MTWIFI_CFG_SETUP_FAILED"
 		return 1
 	fi

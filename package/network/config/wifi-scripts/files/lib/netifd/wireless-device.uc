@@ -9,6 +9,9 @@ const NOTIFY_CMD_SET_DATA = 1;
 const NOTIFY_CMD_PROCESS_ADD = 2;
 const NOTIFY_CMD_SET_RETRY = 4;
 
+// netifd.process passes the raw waitpid status from the shell handler.
+const MTWIFI_UNTOUCHED = 75 << 8;
+const MTWIFI_WAITING_FOR_NETDEV = 76 << 8;
 const DEFAULT_RETRY = 3;
 const DEFAULT_SCRIPT_TIMEOUT = 30 * 1000;
 
@@ -128,39 +131,18 @@ function wdev_config_init(wdev)
 				break;
 	}
 
+	let prev = wdev.handler_data;
+	if (wdev.data.config.type == "mtwifi" && wdev.state == "up")
+		wdev.previous = { state: wdev.state, data: prev, procs: wdev.procs, config: wdev.handler_config };
 	wdev.handler_config = {
 		config,
 		interfaces,
 	};
 
-	let prev = wdev.handler_data;
 	wdev.handler_data = {};
 
 	if (prev && prev[wdev.name])
 		wdev.handler_data[wdev.name] = prev[wdev.name];
-}
-
-function wdev_setup_cb(wdev, status)
-{
-	if (wdev.data.config.type == "mtwifi" &&
-	    (wdev.cancel_setup || !wdev.autostart || (wdev.state == "up" && status))) {
-		wdev.teardown();
-		return;
-	}
-	if (wdev.state != "setup") {
-		if (wdev.state == "up" && wdev.config_change) {
-			wdev_config_init(wdev);
-			wdev.setup();
-		}
-		return;
-	}
-
-	if (wdev.retry > 0)
-		wdev.retry--;
-	else
-		wdev.retry_setup_failed = true;
-
-	wdev.teardown();
 }
 
 function wdev_teardown_cb(wdev, status)
@@ -212,24 +194,77 @@ function run_handler_timeout(job)
 	run_handler_cb(job, 1);
 }
 
+// A quick down/up queues setups in teardown completion order. Select
+// within the first eligible card, keeping the global handler serialized.
+function next_handler()
+{
+	let devices = netifd.wireless.devices;
+	let failed = filter(keys(devices), name => devices[name].teardown_failed);
+	let names = sort(keys(wdev_handler), (a, b) => wdev_handler[a].sequence - wdev_handler[b].sequence);
+	let selected, rank, card;
+	for (let name in names) {
+		let job = wdev_handler[name];
+		let slot = job.wdev.data.config.type == "mtwifi" ? job.wdev.slot : null;
+		let down = job.op == "teardown";
+		// Setup may unload the shared module. Never run a lower slot's
+		// teardown past a failed secondary on that physical card.
+		if (job.wdev.data.config.type == "mtwifi" && length(failed)) {
+			if (!down || (slot && length(filter(failed, peer =>
+				devices[peer].slot?.card == slot.card && devices[peer].slot.slot > slot.slot))))
+				continue;
+		}
+		if (!slot) {
+			if (!selected) return name;
+			continue;
+		}
+		if (selected && card != slot.card)
+			continue;
+		let priority = down ? -slot.slot : slot.slot;
+		if (!selected || priority < rank) {
+			selected = name;
+			rank = priority;
+			card = slot.card;
+		}
+	}
+	return selected;
+}
+
+// If a primary is waiting for its PCI netdevice, defer fresh sibling
+// starts without keeping netifd's global handler queue busy. Already live
+// siblings and ordinary config errors retain their normal fallback.
+function defer_for_hotplug(wdev)
+{
+	let slot = wdev.slot;
+	if (!slot || slot.slot == 1 || wdev.previous?.state != "down" || wdev.cancel_setup)
+		return false;
+
+	for (let _, peer in netifd.wireless.devices) {
+		if (peer.slot?.card != slot.card || peer.slot.slot != 1 ||
+		    !peer.waiting_for_netdev || !peer.autostart || peer.data.config.disabled)
+			continue;
+
+		wdev.state = "down";
+		delete wdev.previous;
+		wdev.deferred = true;
+		return true;
+	}
+	return false;
+}
+
 function run_next_handler()
 {
 	while (!wdev_cur && length(wdev_handler)) {
-		let cleanup_failed = false;
-		for (let _, radio in netifd.wireless.devices)
-			if (radio.teardown_failed)
-				cleanup_failed = true;
-		let names = filter(keys(wdev_handler), name => {
-			let job = wdev_handler[name];
-			return !cleanup_failed || job.op == "teardown" || job.wdev.data.config.type != "mtwifi";
-		});
-		let name = sort(names, (a, b) => wdev_handler[a].sequence - wdev_handler[b].sequence)[0];
+		let name = next_handler();
 		if (!name)
 			break;
 		let job = wdev_cur = wdev_handler[name];
 		delete wdev_handler[name];
 
 		let wdev = job.wdev;
+		if (job.op == "setup" && defer_for_hotplug(wdev)) {
+			wdev_cur = null;
+			continue;
+		}
 		wdev.dbg("run " + job.op);
 		wdev.handler_config.data = wdev.handler_data[wdev.name] ?? {};
 		job.task = netifd.process({
@@ -281,6 +316,9 @@ function __wdev_proc_check(wdev, proc)
 
 function wdev_proc_check(wdev)
 {
+	// A shared WEXT reload stops sibling authenticators before reconf.
+	if (wdev.data.config.type == "mtwifi" && wdev_cur?.wdev.data.config.type == "mtwifi")
+		return;
 	for (let proc in wdev.procs)
 		if (__wdev_proc_check(wdev, proc))
 			break;
@@ -298,6 +336,48 @@ function wdev_proc_add(wdev, data)
 }
 
 
+function wdev_setup_cb(wdev, status)
+{
+	let previous = wdev.previous;
+	delete wdev.previous;
+	if (wdev.slot?.slot == 1) {
+		wdev.waiting_for_netdev = status == MTWIFI_WAITING_FOR_NETDEV;
+		if (!status && wdev.state == "up" && !wdev.config_change && !wdev.cancel_setup)
+			for (let _, peer in netifd.wireless.devices)
+				if (peer.deferred && peer.slot?.card == wdev.slot.card && peer.autostart)
+					peer.start();
+	}
+	if (status == MTWIFI_UNTOUCHED && previous && !wdev.cancel_setup && wdev.autostart) {
+		wdev.state = previous.state;
+		wdev.handler_data = previous.data;
+		wdev.handler_config = previous.config;
+		wdev.retry_setup_failed = true;
+		for (let proc in previous.procs)
+			wdev_proc_add(wdev, proc);
+		netifd.log(netifd.L_NOTICE, `wireless: ${wdev.name}: sibling stop failed, preserving radio\n`);
+		return;
+	}
+	if (wdev.data.config.type == "mtwifi" &&
+	    (wdev.cancel_setup || !wdev.autostart || (wdev.state == "up" && status))) {
+		wdev.teardown();
+		return;
+	}
+	if (wdev.state != "setup") {
+		if (wdev.state == "up" && wdev.config_change) {
+			wdev_config_init(wdev);
+			wdev.setup();
+		}
+		return;
+	}
+
+	if (wdev.retry > 0)
+		wdev.retry--;
+	else
+		wdev.retry_setup_failed = true;
+
+	wdev.teardown();
+}
+
 function setup()
 {
 	if (this.state != "up" && this.state != "down")
@@ -307,14 +387,18 @@ function setup()
 	if (!this.autostart || this.retry_setup_failed)
 		return;
 
+	if (this.data.config.type == "mtwifi")
+		this.previous ??= { state: this.state, data: this.handler_data, procs: this.procs, config: this.handler_config };
 	wdev_proc_reset(this);
 	delete this.config_change;
+	delete this.deferred;
 	this.state = "setup";
 	run_handler(this, "setup", wdev_setup_cb);
 }
 
 function teardown()
 {
+	delete this.previous;
 	delete this.cancel_setup;
 
 	this.dbg("teardown, state=" + this.state);
@@ -432,6 +516,7 @@ function stop()
 {
 	this.dbg("stop, state=" + this.state);
 	this.autostart = false;
+	delete this.deferred;
 	if (this.teardown_failed) return this.teardown();
 
 	switch (this.state) {
@@ -607,7 +692,7 @@ function status()
 	}
 	return {
 		up: this.state == "up",
-		pending: this.state == "setup" || (this.state == "teardown" && !this.teardown_failed),
+		pending: !!this.deferred || this.state == "setup" || (this.state == "teardown" && !this.teardown_failed),
 		teardown_failed: !!this.teardown_failed,
 		autostart: this.autostart,
 		disabled: !!this.data.config.disabled,

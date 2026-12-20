@@ -286,12 +286,9 @@ function vif_status(ifname)
     return "down"
 end
 
-function is_dbdc_inited(ifname)
-    local mac = utils.trim(utils.read_pipe("cat /sys/class/net/"..ifname.."/address 2>/dev/null"))
-    if mac and mac ~= "00:00:00:00:00:00" then
-        return true
-    end
-    return false
+local function dbdc_initialized(ifname)
+    local mac = utils.trim(fs.readfile("/sys/class/net/" .. ifname .. "/address"))
+    return mac and mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") and mac ~= "00:00:00:00:00:00"
 end
 
 function ifup(ifname)
@@ -441,64 +438,98 @@ function __apcli_auto_connect(ifname)
     __exec_iwpriv_cmd(ifname, "ApCliAutoConnect", "3")
 end
 
--- modprobe may return before PCI registration completes. Siblings have
--- their own netifd/hotplug retry path and must not block this radio.
-local function wait_for_netdev(ifname, budget)
-    if not ifname or ifname == "" then return false end
-    while not utils.exists("/sys/class/net/" .. ifname) do
-        if budget.remaining == 0 then
-            nixio.syslog("err", "mtwifi-cfg: timed out waiting for " .. ifname)
+local function ordered_radios(sibling)
+    local names, slots = l1parser.radio_order(l1dat)
+    if not names or not sibling then return names end
+    local radios = {}
+    local card = slots[sibling].card
+    for _, name in ipairs(names) do
+        if slots[l1dat.devname_ridx[name]].card == card then
+            radios[#radios + 1] = name
+        end
+    end
+    return radios
+end
+
+-- /proc/uptime is monotonic across wall clock adjustments. Bound the total
+-- sleep as well, even if procfs is temporarily unavailable.
+local function uptime_ms()
+    local seconds = tonumber((fs.readfile("/proc/uptime") or ""):match("^[%d.]+"))
+    if seconds then return math.floor(seconds * 1000 + 0.5) end
+end
+
+local function new_budget()
+    return { start = uptime_ms(), elapsed = 0 }
+end
+
+local function wait_for(budget, name, phase, ready)
+    while true do
+        local now = uptime_ms()
+        if now and budget.start then budget.elapsed = math.max(budget.elapsed, now - budget.start) end
+        local left = 15000 - budget.elapsed
+        if left >= 0 and ready(name) then
+            nixio.syslog("info", "mtwifi-cfg: " .. name .. " " .. phase .. " elapsed_ms=" .. budget.elapsed)
+            return true
+        end
+        if left <= 0 then
+            nixio.syslog("err", "mtwifi-cfg: " .. name .. " timeout=" .. phase .. " elapsed_ms=" .. budget.elapsed)
             return false
         end
-        budget.remaining = budget.remaining - 1
-        nixio.nanosleep(0, 100000000)
+        local delay = math.min(100, left)
+        nixio.nanosleep(0, delay * 1000000)
+        budget.elapsed = budget.elapsed + delay
+    end
+end
+
+local function registered(name)
+    local index = tonumber(fs.readfile("/sys/class/net/" .. name .. "/ifindex") or "")
+    return index and index > 0 and vif_status(name) ~= nil
+end
+
+local function admin_up(name)
+    return vif_status(name) == "up"
+end
+
+local function start_vif(name, mode, budget)
+    if not name or not name:match("^[%w_%-]+$") then return false end
+    if budget and not wait_for(budget, name, "registered", registered) then return false end
+    if not ifup(name) then return false end
+    if budget and not wait_for(budget, name, "admin_up", admin_up) then return false end
+    if mode == "ap" then
+        -- WEXT asserts carrier in ndo_open, including during DFS CAC.
+        -- Neither carrier nor IFF_UP proves a client can associate.
+        local carrier = tonumber(fs.readfile("/sys/class/net/" .. name .. "/carrier") or "")
+        nixio.syslog("info", "mtwifi-cfg: " .. name .. " carrier=" .. (carrier or "unknown") ..
+            " ap_ready=unverified")
     end
     return true
 end
 
-function mtwifi_up(devname, cfg, restore_vifs, is_dbdc, wait_budget)
-    nixio.syslog("info", "mtwifi-cfg: start "..devname)
-    local dev = l1dat.devname_ridx[devname]
-    if not dev then return false end
+-- Older DBDC drivers create sibling netdevices when the first interface
+-- opens. Never cycle a primary which was already up.
+local function init_dbdc(dev, budget)
+    local primary = l1dat.devname_ridx[dev.INDEX .. "_" .. dev.mainidx .. "_1"]
+    if not primary then return false end
+    local name = primary.main_ifname
+    if not wait_for(budget, name, "registered", registered) then return false end
+    if dbdc_initialized(name) then return true end
+    local running = admin_up(name)
+    if not running and not ifup(name) then return false end
+    local ok = wait_for(budget, name, "dbdc_initialized", dbdc_initialized)
+    if not running and not ifdown(name) then return false end
+    return ok
+end
 
-    if is_dbdc then
-        local dbdc_main_dev = l1dat.devname_ridx[dev.INDEX .. "_1_1"]
-        if not dbdc_main_dev then return false end
-        local dbdc_main_ifname = dbdc_main_dev.main_ifname
-
-        if wait_budget and not wait_for_netdev(dbdc_main_ifname, wait_budget) then return false end
-        if not is_dbdc_inited(dbdc_main_ifname) then
-            nixio.syslog("info", "mtwifi-cfg: dbdc card init...")
-            if not ifup(dbdc_main_ifname) then return false end
-            utils.sleep(1)
-            if not ifdown(dbdc_main_ifname) then return false end
-        end
-
-        if restore_vifs and devname ~= cfg.device then
-            -- restart ap vif
-            for _,vif in ipairs(restore_vifs) do
-                if vif_in_dev(vif, dev) and (not vif_is_apcli(vif, dev)) then
-                    nixio.syslog("info", "mtwifi-cfg: restore ap vif: "..vif)
-                    if not ifup(vif) then return false end
-                end
-            end
-            -- restart apcli vif
-            for _,vif in ipairs(restore_vifs) do
-                if vif_is_apcli(vif, dev) then
-                    nixio.syslog("info", "mtwifi-cfg: restore apcli vif: "..vif)
-                    if not ifup(vif) then return false end
-                    __apcli_auto_connect(vif)
-                end
-            end
-            return true
-        end
-    end
-
-    if wait_budget and not wait_for_netdev(dev.main_ifname, wait_budget) then return false end
+local function mtwifi_up(cfg, budget)
+    nixio.syslog("info", "mtwifi-cfg: start " .. cfg.device)
+    local dev = l1dat.devname_ridx[cfg.device]
+    local vifs = ordered_vifs(cfg)
     for _, mode in ipairs({"ap", "sta"}) do
-        for _, v in ipairs(ordered_vifs(cfg)) do
-            if v.config.mode == mode and not defs.disabled(v.config.disabled) and not ifup(v.mtwifi_ifname) then
-                return false
+        for _, v in ipairs(vifs) do
+            if v.config.mode == mode and not defs.disabled(v.config.disabled) then
+                if budget and v.mtwifi_ifname ~= dev.main_ifname and not registered(dev.main_ifname) and
+                    not wait_for(budget, dev.main_ifname, "registered", registered) then return false end
+                if not start_vif(v.mtwifi_ifname, mode, budget) then return false end
             end
         end
     end
@@ -527,25 +558,49 @@ local function stop_dot1x(dev)
     return true
 end
 
--- Use physical L1 indices, not user-defined UCI aliases. Restore primary
--- first and walk the same list backwards when closing shared resources.
-local function ordered_radios(sibling)
-    local radios = {}
-    local devices = l1dat.devname_ridx
-    for name, dev in pairs(devices) do
-        if not sibling or (dev.INDEX == sibling.INDEX and dev.mainidx == sibling.mainidx) then
-            radios[#radios + 1] = name
+-- Reconf still runs the normal netifd, authenticator and iwpriv hooks.
+-- Consume the handoff once, only for this exact set of reopened VIFs.
+local function resume_path(dev)
+    return "/var/run/mtwifi-reopened-" .. dev.main_ifname
+end
+
+local function vif_stamp(names)
+    local stamp = {}
+    for _, name in ipairs(names) do
+        local index = tonumber(fs.readfile("/sys/class/net/" .. name .. "/ifindex") or "")
+        if not index or index <= 0 or not admin_up(name) then return nil end
+        stamp[#stamp + 1] = name .. "=" .. index
+    end
+    table.sort(stamp)
+    return table.concat(stamp, " ")
+end
+
+local function consume_resume(dev, cfg)
+    local path = resume_path(dev)
+    local saved = fs.readfile(path)
+    if not saved or saved == "" or not os.remove(path) then return false end
+    local expected = {}
+    for _, vif in ipairs(ordered_vifs(cfg)) do
+        if not defs.disabled(vif.config.disabled) then expected[#expected + 1] = vif.mtwifi_ifname end
+    end
+    return saved == vif_stamp(expected)
+end
+
+local function reopen(dev, names, budget)
+    for _, sta in ipairs({false, true}) do
+        for _, name in ipairs(names) do
+            if vif_is_apcli(name, dev) == sta then
+                if not start_vif(name, sta and "sta" or "ap", budget) then return false end
+            end
         end
     end
-    table.sort(radios, function(a, b)
-        local x, y = devices[a], devices[b]
-        if x.INDEX ~= y.INDEX then return x.INDEX < y.INDEX end
-        if x.mainidx ~= y.mainidx then return x.mainidx < y.mainidx end
-        local sx, sy = x.subidx or 1, y.subidx or 1
-        if sx ~= sy then return sx < sy end
-        return a < b
-    end)
-    return radios
+    local stamp = vif_stamp(names)
+    if not stamp then return false end
+    if fs.writefile(resume_path(dev), stamp) ~= #stamp then
+        os.remove(resume_path(dev))
+        nixio.syslog("warning", "mtwifi-cfg: cannot save reopened interfaces for " .. dev.main_ifname)
+    end
+    return true
 end
 
 function mtwifi_down(devname, cfg)
@@ -571,6 +626,7 @@ function mtwifi_down(devname, cfg)
     end
     -- Finish collecting the radio state before stopping its authenticator.
     if not stop_dot1x(dev) then return {}, false end
+    os.remove(resume_path(dev))
     -- Closing and reopening the same netdev can preserve its ifindex.
     local receipt = whnat_receipt(dev)
     if receipt then os.remove(receipt) end
@@ -648,23 +704,70 @@ function mtwifi_reinstall(restore, order)
     return true
 end
 
-local function restart_other_radios(current, affected)
+-- Only directly reopen a sibling whose active BSS/station slots still
+-- match UCI. Let netifd rebuild changed sets, including removed APs.
+local function enabled_radios()
+    local enabled = {}
+    local function disabled(value)
+        return defs.disabled(value) or value == "true" or value == "yes"
+    end
     local cursor = uci.cursor()
     cursor:foreach("wireless", "wifi-device", function(section)
         local name = section[".name"]
-        if name ~= current and (not affected or affected[name]) and
-            section.type == "mtwifi" and l1dat.devname_ridx[name] and
-            tostring(section.disabled) ~= "1" and name:match("^[%w_]+$") then
-            local request = cjson.encode({ device = name })
-            local quoted = "'" .. request:gsub("'", "'\\''") .. "'"
-            local command = "(ubus call network.wireless down " .. quoted ..
-                "; ubus call network.wireless up " .. quoted .. ") </dev/null >/dev/null 2>&1 9>&- &"
-            if not command_ok(command) then
-                nixio.syslog("err", "mtwifi-cfg: could not restart sibling radio")
+        if section.type == "mtwifi" and not disabled(section.disabled) and name:match("^[%w_]+$") then
+            enabled[name] = {ap = 0, sta = 0}
+        end
+    end)
+    cursor:foreach("wireless", "wifi-iface", function(iface)
+        local mode = iface.mode
+        if mode ~= "ap" and mode ~= "sta" then return end
+        local devices = iface.device
+        if type(devices) == "string" then devices = devices:gsub("%s+", " "):split(" ") end
+        for _, name in ipairs(devices or {}) do
+            local radio = enabled[name]
+            if radio then
+                if disabled(iface.disabled) then radio.changed = true
+                else radio[mode] = radio[mode] + 1 end
             end
         end
     end)
     cursor:close()
+    return enabled
+end
+
+local function same_slots(dev, radio, names)
+    if radio.changed or radio.ap + radio.sta ~= #names then return false end
+    local expected = {}
+    for i = 0, radio.ap - 1 do expected[dev.ext_ifname .. i] = true end
+    for i = 0, radio.sta - 1 do expected[dev.apcli_ifname .. i] = true end
+    for _, name in ipairs(names) do
+        if not expected[name] then return false end
+    end
+    return true
+end
+
+-- Submit requests in L1 order from one child. netifd serializes the
+-- handlers and cannot run any of them until this setup releases fd 9.
+local function restart_other_radios(radios, current, affected, enabled, resumed)
+    local requests = {}
+    for _, name in ipairs(radios) do
+        if name ~= current and affected[name] and enabled[name] then
+            local quoted = "'" .. cjson.encode({ device = name }) .. "'"
+            local function request(op)
+                requests[#requests + 1] = "ubus call network.wireless " .. op .. " " .. quoted
+            end
+            if resumed and resumed[name] then
+                request("reconf")
+            else
+                request("down")
+                request("up")
+            end
+        end
+    end
+    if #requests > 0 and not command_ok("(" .. table.concat(requests, "; ") ..
+        ") </dev/null >/dev/null 2>&1 9>&- &") then
+        nixio.syslog("err", "mtwifi-cfg: could not restart sibling radios")
+    end
 end
 
 function __exec_iwpriv_cmd(ifname, key, val)
@@ -995,8 +1098,8 @@ function mtwifi_cfg_setup(argv)
         type(cfg.interfaces) ~= "table" or not l1dat then return false end
 
     local devname = cfg.device
-    local dev = l1dat.devname_ridx[devname]
-
+    -- Only a configured owner can be the target in the ordered radio list.
+    local dev = rawget(l1dat.devname_ridx, devname)
     if not dev then return false end
 
     local device_band = l1parser.device_band(dev)
@@ -1437,59 +1540,91 @@ function mtwifi_cfg_setup(argv)
     changes[profile].removed = removed_pp
     if not commit_profiles(changes) then return false end
     local is_dbdc = string.find(profile, "dbdc") ~= nil
+    local restart, later, reopened
     local function recover(start_attempted)
         -- A failed sibling teardown can precede the target in reverse
         -- order. Never close an untouched primary during rollback.
+        if later then
+            for i = #later, 1, -1 do
+                reopened[later[i]] = nil
+                local _, stopped = mtwifi_down(later[i])
+                if not stopped then
+                    nixio.syslog("err", "mtwifi-cfg: could not unwind " .. later[i])
+                    start_attempted = false
+                    break
+                end
+            end
+        end
         if start_attempted then
             local _, stopped = mtwifi_down(devname)
             if not stopped then nixio.syslog("err", "mtwifi-cfg: wireless cleanup failed") end
         end
         if not restore_profile() then nixio.syslog("err", "mtwifi-cfg: profile recovery failed") end
+        if restart then restart() end
         return false
     end
 
-    local function stop_radios(radios)
-        local affected, restore_vifs = {}, {}
+    if reinstall_wifidrv or (is_dbdc and next(cfg_diff) ~= nil) then
+        -- Only unloading mt_wifi affects every card. A legacy DBDC update
+        -- is local to the physical card, even on a board with identical chips.
+        local siblings = ordered_radios(dev)
+        if not siblings then return recover(false) end
+        local radios = reinstall_wifidrv and ordered_radios() or siblings
+        local affected, restore = {}, {}
+        reopened, later = {}, {}
+        local enabled = enabled_radios()
+        restart = function()
+            restart_other_radios(radios, devname, affected, enabled, reopened)
+        end
+        local touched = false
         for i = #radios, 1, -1 do
             local name = radios[i]
+            if name == devname then touched = true end
             local vifs, stopped, active = mtwifi_down(name, cfg)
             if active then affected[name] = true end
             if not stopped then
                 recover(false)
-                restart_other_radios(devname, affected)
-                return nil
+                -- netifd normally tears down the target after a failed
+                -- setup. Tell it when this target was never touched.
+                return false, not touched
             end
-            for _, vif in ipairs(vifs) do restore_vifs[#restore_vifs + 1] = vif end
+            restore[name] = vifs
         end
-        return restore_vifs
-    end
 
-    if reinstall_wifidrv then
-        if not stop_radios(ordered_radios()) then return false end
-        if not mtwifi_reinstall(restore_profile, module_order) then
-            restart_other_radios(devname)
+        if reinstall_wifidrv and not mtwifi_reinstall(restore_profile, module_order) then
+            restart()
             return false
         end
-        local started = mtwifi_up(devname, cfg, nil, is_dbdc, { remaining = 150 })
-        if not started then recover(true) end
-        restart_other_radios(devname)
-        if not started then return false end
-    elseif is_dbdc and next(cfg_diff) ~= nil then
-        local siblings = ordered_radios(dev)
-        local restore_vifs = stop_radios(siblings)
-        if not restore_vifs then return false end
-        local started = mtwifi_up(devname, cfg, nil, true)
-        if not started then recover(true) end
-        for _, name in ipairs(siblings) do
-            if name ~= devname and not mtwifi_up(name, cfg, restore_vifs, true) then
-                nixio.syslog("err", "mtwifi-cfg: could not restore " .. name)
+        local budget = new_budget()
+        local attempted = false
+        local function start_card()
+            if is_dbdc and not init_dbdc(dev, budget) then return false end
+            for _, name in ipairs(siblings) do
+                if name == devname then
+                    attempted = true
+                    if not mtwifi_up(cfg, budget) then return false end
+                elseif affected[name] and enabled[name] then
+                    local peer = l1dat.devname_ridx[name]
+                    if same_slots(peer, enabled[name], restore[name]) then
+                        if attempted then later[#later + 1] = name end
+                        if not reopen(peer, restore[name], budget) then return false end
+                        reopened[name] = true
+                    elseif not attempted and enabled[name].ap + enabled[name].sta > 0 then
+                        -- A changed primary belongs to netifd. Still wait for
+                        -- driver registration before starting its secondary.
+                        if not wait_for(budget, peer.main_ifname, "registered", registered) then return false end
+                    end
+                end
             end
+            return attempted
         end
-        if not started then return false end
-    else
+        if not start_card() then return recover(attempted) end
+    elseif not consume_resume(dev, cfg) or next(cfg_diff) ~= nil then
         local _, stopped = mtwifi_down(devname)
         if not stopped then return recover(false) end
-        if not mtwifi_up(devname, cfg, nil, is_dbdc) then return recover(true) end
+        local budget = is_dbdc and new_budget() or nil
+        if is_dbdc and not init_dbdc(dev, budget) then return recover(false) end
+        if not mtwifi_up(cfg, budget) then return recover(true) end
     end
 
     if ownip then
@@ -1506,6 +1641,7 @@ function mtwifi_cfg_setup(argv)
         if before and (before.WHNAT == "0" or before.WHNAT == "1") then whnat_apply(whnat, before.WHNAT) end
         return false
     end
+    if restart then restart() end
     return true
 end
 
@@ -1516,6 +1652,7 @@ function mtwifi_cfg_down(devname)
         return stopped
     end
     local radios = ordered_radios()
+    if not radios then return false end
     for i = #radios, 1, -1 do
         local _, stopped = mtwifi_down(radios[i])
         if not stopped then return false end
@@ -1533,7 +1670,9 @@ local action = {
 
     ["setup"] = function()
         local argv = io.read()
-        if not argv or not mtwifi_cfg_setup(argv) then os.exit(1) end
+        if not argv then os.exit(1) end
+        local ok, untouched = mtwifi_cfg_setup(argv)
+        if not ok then os.exit(untouched and 75 or 1) end
     end
 }
 
