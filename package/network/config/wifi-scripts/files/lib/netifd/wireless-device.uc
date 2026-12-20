@@ -170,7 +170,8 @@ function __wdev_proc_check(wdev, proc)
 function wdev_proc_check(wdev)
 {
 	// A shared WEXT reload stops sibling authenticators before reconf.
-	if (wdev.data.config.type == "mtwifi" && (wdev.primary_failed || wdev.wait_primary || wdev_cur?.wdev.data.config.type == "mtwifi"))
+	if (wdev.data.config.type == "mtwifi" && (wdev.primary_failed || wdev.wait_primary ||
+	    wdev.recovering || wdev_cur?.wdev.data.config.type == "mtwifi"))
 		return;
 	for (let proc in wdev.procs)
 		if (__wdev_proc_check(wdev, proc))
@@ -200,7 +201,7 @@ function restore_previous(wdev, previous)
 
 // Do not keep an UP snapshot or an indefinite pending result after the
 // primary stops making progress. Keep handler_data internally for a later
-// ordered shutdown. Only a fresh primary completion can resume this attempt.
+// ordered shutdown. A configured primary must complete a fresh setup.
 function primary_failed(wdev)
 {
 	if (wdev.data.config.type != "mtwifi" || wdev.slot?.slot != 1)
@@ -227,6 +228,25 @@ function primary_failed(wdev)
 	}
 }
 
+// A removed or disabled primary cannot send a fresh UP. Only a completed
+// teardown (or an already down owner) retires the dependency. Ordinary
+// down, retry exhaustion and failed cleanup must keep the barrier.
+function release_retired_primary(peer)
+{
+	if (!peer.primary_failed || !peer.autostart || peer.delete ||
+	    peer.data.config.disabled || peer.teardown_failed)
+		return false;
+
+	let owner = netifd.wireless.devices[peer.primary_failed];
+	if (owner && (!owner.data.config.disabled || owner.state != "down" || owner.teardown_failed))
+		return false;
+
+	delete peer.primary_failed;
+	// Keep any pre-reload UP snapshot private until a new setup succeeds.
+	peer.recovering = true;
+	return true;
+}
+
 function wdev_teardown_cb(wdev, status)
 {
 	delete wdev.cleanup_retrying;
@@ -243,18 +263,22 @@ function wdev_teardown_cb(wdev, status)
 	}
 
 	delete wdev.teardown_failed;
+	delete wdev.recovering;
 	delete wdev.unwind_failed;
 	wdev.handler_data = {};
 	wdev.state = "down";
 	if (wdev.data.config.type == "mtwifi" && wdev.config_change)
 		wdev_config_init(wdev);
 
-	if (wdev.delete) {
+	if (wdev.delete)
 		delete_wdev(wdev.data.name);
-		return;
+	if (wdev.data.config.type == "mtwifi" && (wdev.delete || wdev.data.config.disabled)) {
+		for (let _, peer in netifd.wireless.devices)
+			if (peer.primary_failed == wdev.name && release_retired_primary(peer))
+				peer.update();
 	}
-
-	wdev.setup();
+	if (!wdev.delete)
+		wdev.setup();
 }
 
 function run_handler_cb(job, status)
@@ -369,6 +393,9 @@ function run_next_handler()
 			delete config.mtwifi_waiters;
 			delete config.mtwifi_primary;
 			delete config.mtwifi_unwind;
+			delete config.mtwifi_removed_slot;
+			if (job.op == "teardown" && wdev.delete && wdev.slot)
+				config.mtwifi_removed_slot = sprintf("%d:%d", wdev.slot.card, wdev.slot.slot);
 			if (job.op == "teardown" && wdev.unwind_failed)
 				config.mtwifi_unwind = true;
 			if (job.op == "setup" && wdev.slot?.slot == 1) {
@@ -620,7 +647,7 @@ function update(data)
 		this.ifindex_cache = {};
 	}
 
-	if (this.primary_failed) {
+	if (this.primary_failed && !release_retired_primary(this)) {
 		this.config_change = true;
 		return;
 	}
@@ -637,8 +664,12 @@ function start()
 
 	this.dbg("start, state=" + this.state);
 	this.autostart = true;
-	if (this.primary_failed || (this.data.config.type == "mtwifi" && this.data.config.disabled))
+	if (this.data.config.type == "mtwifi" && this.data.config.disabled)
 		return;
+	if (this.primary_failed && !release_retired_primary(this))
+		return;
+	if (this.recovering && !this.wait_primary && this.state == "up")
+		return this.update();
 
 	wdev_reset(this);
 	if (this.teardown_failed) return this.teardown();
@@ -657,6 +688,8 @@ function retry_setup()
 	if (this.delete)
 		return;
 
+	if (release_retired_primary(this) || (this.recovering && this.state == "up" && this.autostart))
+		return this.start();
 	if (this.wait_primary || this.primary_failed) {
 		let owner = netifd.wireless.devices[this.wait_primary ?? this.primary_failed];
 		if (owner?.state == "down" && owner.autostart && !owner.delete && !owner.data.config.disabled)
@@ -716,6 +749,7 @@ function wdev_mark_up(wdev)
 		if (data.ifname)
 			handle_link(data.ifname, data, true);
 	}
+	delete wdev.recovering;
 	wdev.state = "up";
 
 	return 0;
@@ -795,7 +829,7 @@ function notify(req)
 function hotplug(name, add)
 {
 	if (add && this.data.config.type == "mtwifi" &&
-	    (this.state != "up" || !this.autostart || this.primary_failed || this.wait_primary))
+	    (this.state != "up" || !this.autostart || this.primary_failed || this.wait_primary || this.recovering))
 		return;
 	let dev = name;
 	let m = match(name, /(.+)\.sta.+/);
@@ -822,7 +856,7 @@ function get_status_data(wdev, vif, parent_vif)
 		section: vif.name,
 		config: vif.config
 	};
-	if (hdata && hdata.ifname && !wdev.wait_primary && !wdev.primary_failed && !wdev.teardown_failed)
+	if (hdata && hdata.ifname && !wdev.wait_primary && !wdev.primary_failed && !wdev.recovering && !wdev.teardown_failed)
 		data.ifname = hdata.ifname;
 	return data;
 }
@@ -856,7 +890,7 @@ function status()
 		});
 	}
 	return {
-		up: this.state == "up" && !this.wait_primary && !this.primary_failed,
+		up: this.state == "up" && !this.wait_primary && !this.primary_failed && !this.recovering,
 		pending: !!this.wait_primary || !!this.deferred || this.state == "setup" || (this.state == "teardown" && !this.teardown_failed),
 		teardown_failed: !!this.teardown_failed,
 		autostart: this.autostart,
