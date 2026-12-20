@@ -14,6 +14,7 @@ const MTWIFI_UNTOUCHED = 75 << 8;
 const MTWIFI_WAITING_FOR_NETDEV = 76 << 8;
 const MTWIFI_NEEDS_PRIMARY = 77 << 8;
 const MTWIFI_UNWIND_FAILED = 78 << 8;
+const MTWIFI_OWNER_RETURNED = 79 << 8;
 const DEFAULT_RETRY = 3;
 const DEFAULT_SCRIPT_TIMEOUT = 30 * 1000;
 
@@ -199,6 +200,23 @@ function restore_previous(wdev, previous)
 		wdev_proc_add(wdev, proc);
 }
 
+// Only a dispatched handler needs cancellation and a checked unwind.
+// A queued setup has not touched the radio or installed any processes.
+function cancel_queued_setup(wdev)
+{
+	let job = wdev_handler[wdev.name];
+	if (job?.op != "setup" || job.wdev != wdev)
+		return false;
+
+	delete wdev_handler[wdev.name];
+	let previous = wdev.previous;
+	delete wdev.previous;
+	if (previous)
+		restore_previous(wdev, previous);
+	wdev.config_change = true;
+	return true;
+}
+
 // Do not keep an UP snapshot or an indefinite pending result after the
 // primary stops making progress. Keep handler_data internally for a later
 // ordered shutdown. A configured primary must complete a fresh setup.
@@ -212,13 +230,8 @@ function primary_failed(wdev)
 			continue;
 		// Invalidation can arrive between release and actual dispatch.
 		// Drop only a queued retry, never a teardown or a live process.
-		if (peer.primary_ready && wdev_handler[peer.name]?.op == "setup") {
-			delete wdev_handler[peer.name];
-			let previous = peer.previous;
-			delete peer.previous;
-			if (previous)
-				restore_previous(peer, previous);
-		}
+		if (peer.primary_ready)
+			cancel_queued_setup(peer);
 		delete peer.wait_primary;
 		delete peer.deferred;
 		delete peer.primary_ready;
@@ -247,9 +260,26 @@ function release_retired_primary(peer)
 	return true;
 }
 
-function wdev_teardown_cb(wdev, status)
+function finish_retirement(wdev)
+{
+	if (wdev.delete)
+		delete_wdev(wdev.data.name);
+	if (wdev.data.config.type == "mtwifi" && (wdev.delete || wdev.data.config.disabled)) {
+		for (let _, peer in netifd.wireless.devices)
+			if (peer.primary_failed == wdev.name && release_retired_primary(peer))
+				peer.update();
+	}
+}
+
+function wdev_teardown_cb(wdev, status, removed)
 {
 	delete wdev.cleanup_retrying;
+	if (status == MTWIFI_OWNER_RETURNED && removed && wdev.readded && !wdev.delete) {
+		// Old removal found the same UCI owner back on this slot. Retry
+		// once as an owner-checked teardown, never as a slot removal.
+		wdev.teardown_failed = true;
+		return wdev.teardown();
+	}
 	if (wdev.data.config.type == "mtwifi" && status) {
 		wdev.teardown_failed = true;
 		wdev.retry_setup_failed = true;
@@ -270,13 +300,7 @@ function wdev_teardown_cb(wdev, status)
 	if (wdev.data.config.type == "mtwifi" && wdev.config_change)
 		wdev_config_init(wdev);
 
-	if (wdev.delete)
-		delete_wdev(wdev.data.name);
-	if (wdev.data.config.type == "mtwifi" && (wdev.delete || wdev.data.config.disabled)) {
-		for (let _, peer in netifd.wireless.devices)
-			if (peer.primary_failed == wdev.name && release_retired_primary(peer))
-				peer.update();
-	}
+	finish_retirement(wdev);
 	if (!wdev.delete)
 		wdev.setup();
 }
@@ -300,7 +324,8 @@ function run_handler_cb(job, status)
 		else
 			job.wdev.unwind_failed = true;
 	}
-	job.cb(job.wdev, status);
+	job.cb(job.wdev, status, job.op == "setup" ? job.primary_at_start : job.removed,
+	       job.data != job.wdev.data);
 }
 
 function run_handler_timeout(job)
@@ -371,6 +396,19 @@ function defer_for_hotplug(wdev)
 	return false;
 }
 
+function primary_for(wdev)
+{
+	let slot = wdev.slot;
+	if (!slot || slot.slot == 1)
+		return null;
+
+	for (let _, owner in netifd.wireless.devices)
+		if (owner.slot?.card == slot.card && owner.slot.slot == 1 &&
+		    owner.data.config.type == "mtwifi")
+			return owner;
+	return null;
+}
+
 function run_next_handler()
 {
 	while (!wdev_cur && length(wdev_handler)) {
@@ -389,13 +427,22 @@ function run_next_handler()
 		if (wdev.data.config.type == "mtwifi") {
 			// Hand off dependencies at dispatch, not enqueue. A primary
 			// handler may have been queued before a sibling yielded.
+			if (job.op == "setup" && wdev.config_change) {
+				wdev_config_init(wdev);
+				delete wdev.config_change;
+			}
+			job.data = wdev.data;
 			let config = wdev.handler_config;
 			delete config.mtwifi_waiters;
 			delete config.mtwifi_primary;
 			delete config.mtwifi_unwind;
 			delete config.mtwifi_removed_slot;
-			if (job.op == "teardown" && wdev.delete && wdev.slot)
+			delete config.mtwifi_owner_slot;
+			if (job.op == "teardown" && wdev.delete && wdev.slot) {
+				job.removed = true;
 				config.mtwifi_removed_slot = sprintf("%d:%d", wdev.slot.card, wdev.slot.slot);
+			} else if (wdev.readded && wdev.slot)
+				config.mtwifi_owner_slot = sprintf("%d:%d", wdev.slot.card, wdev.slot.slot);
 			if (job.op == "teardown" && wdev.unwind_failed)
 				config.mtwifi_unwind = true;
 			if (job.op == "setup" && wdev.slot?.slot == 1) {
@@ -406,6 +453,11 @@ function run_next_handler()
 						waiters[name] = true;
 				if (length(waiters))
 					config.mtwifi_waiters = waiters;
+			}
+			if (job.op == "setup" && wdev.slot?.slot > 1) {
+				let owner = primary_for(wdev);
+				if (owner && !owner.delete && !owner.data.config.disabled)
+					job.primary_at_start = owner.name;
 			}
 			if (job.op == "setup" && wdev.primary_ready) {
 				config.mtwifi_primary = wdev.primary_ready;
@@ -443,30 +495,31 @@ function run_handler(wdev, op, cb)
 // The Lua preflight runs before ifdown and DAT publication. Keep the
 // existing handler intact during deferral. No sleeping in a callback or
 // while holding mtwifi.lock. Never request the primary twice per attempt.
-function defer_for_primary(wdev)
+function defer_for_primary(wdev, previous_owner, retry)
 {
-	let slot = wdev.slot;
-	if (!slot || slot.slot == 1)
-		return false;
-
-	for (let name, owner in netifd.wireless.devices) {
-		if (owner.slot?.card != slot.card || owner.slot.slot != 1 ||
-		    owner.data.config.type != "mtwifi" || !owner.autostart ||
-		    owner.data.config.disabled || owner.delete || owner.teardown_failed)
-			continue;
-
-		wdev.wait_primary = name;
-		if (owner.waiting_for_netdev && owner.retry_setup_failed) {
-			primary_failed(owner);
-			return true;
-		}
-		if (owner.state == "up")
-			owner.update();
-		else if (owner.state == "down" && !owner.waiting_for_netdev)
-			owner.start();
+	let owner = primary_for(wdev);
+	// The owner may have been retired before this preflight returned.
+	// Record a cleanup dependency even for a previous UP snapshot. Only
+	// an attempt started with an enabled owner can take this retry.
+	if (previous_owner && (!owner || !owner.autostart || owner.delete ||
+	    owner.data.config.disabled || owner.teardown_failed)) {
+		wdev.primary_failed = previous_owner;
+		wdev.retry_setup_failed = wdev.config_change = true;
+		if (release_retired_primary(wdev))
+			wdev.update();
 		return true;
 	}
-	return false;
+	if (retry || !owner || !owner.autostart || owner.data.config.disabled || owner.delete || owner.teardown_failed)
+		return false;
+
+	wdev.wait_primary = owner.name;
+	if (owner.waiting_for_netdev && owner.retry_setup_failed)
+		primary_failed(owner);
+	else if (owner.state == "up")
+		owner.update();
+	else if (owner.state == "down" && !owner.waiting_for_netdev)
+		owner.start();
+	return true;
 }
 
 function primary_done(wdev)
@@ -477,6 +530,8 @@ function primary_done(wdev)
 		if (peer.wait_primary == wdev.name || peer.primary_failed == wdev.name) {
 			delete peer.wait_primary;
 			delete peer.primary_failed;
+			// The owner may have stopped this waiter. Only a fresh UP counts.
+			peer.recovering = true;
 			peer.primary_ready = wdev.name;
 			peer.update();
 		} else if (peer.deferred)
@@ -484,7 +539,7 @@ function primary_done(wdev)
 	}
 }
 
-function wdev_setup_cb(wdev, status)
+function wdev_setup_cb(wdev, status, previous_owner, changed)
 {
 	let previous = wdev.previous;
 	delete wdev.previous;
@@ -500,6 +555,8 @@ function wdev_setup_cb(wdev, status)
 		netifd.log(netifd.L_NOTICE, `wireless: ${wdev.name}: sibling still active, ordered cleanup required\n`);
 		return;
 	}
+	if (!status && wdev.state == "up")
+		delete wdev.readded;
 	if (wdev.data.config.type == "mtwifi" && wdev.slot?.slot == 1) {
 		wdev.waiting_for_netdev = status == MTWIFI_WAITING_FOR_NETDEV;
 		if (!status && wdev.state == "up" && wdev.autostart && !wdev.data.config.disabled &&
@@ -511,8 +568,11 @@ function wdev_setup_cb(wdev, status)
 	    previous && !wdev.cancel_setup && wdev.autostart) {
 		let retry = !!wdev.handler_config.mtwifi_primary;
 		restore_previous(wdev, previous);
-		if (status == MTWIFI_NEEDS_PRIMARY && !retry && defer_for_primary(wdev))
+		if (status == MTWIFI_NEEDS_PRIMARY && defer_for_primary(wdev, previous_owner, retry))
 			return;
+		// The failure belongs to the dispatched generation only.
+		if (changed && !wdev.delete && !wdev.data.config.disabled)
+			return wdev.update();
 		wdev.retry_setup_failed = true;
 		primary_failed(wdev);
 		netifd.log(netifd.L_NOTICE, `wireless: ${wdev.name}: unable to restart safely, preserving radio\n`);
@@ -631,7 +691,12 @@ function wdev_reset(wdev)
 
 function update(data)
 {
-	if (is_equal(this.data, data))
+	if (data && this.delete && this.data.config.type == "mtwifi") {
+		// update_config has matched the physical slot. The Lua action
+		// checks the live owner again under the radio lock.
+		this.readded = true;
+		this.autostart = true;
+	} else if (is_equal(this.data, data))
 		return;
 
 	if (data) {
@@ -668,7 +733,9 @@ function start()
 		return;
 	if (this.primary_failed && !release_retired_primary(this))
 		return;
-	if (this.recovering && !this.wait_primary && this.state == "up")
+	if (this.state == "up" && !this.wait_primary &&
+	    (this.recovering || (this.data.config.type == "mtwifi" &&
+	     this.retry_setup_failed && this.slot?.slot == 1)))
 		return this.update();
 
 	wdev_reset(this);
@@ -712,6 +779,11 @@ function stop()
 	delete this.deferred;
 	delete this.wait_primary;
 	delete this.primary_ready;
+	if (this.data.config.type == "mtwifi" && cancel_queued_setup(this) && this.state == "down") {
+		delete this.recovering;
+		finish_retirement(this);
+		return;
+	}
 	if (this.teardown_failed) return this.teardown();
 
 	switch (this.state) {
@@ -729,7 +801,8 @@ function check()
 	if (!wdev_update_disabled_vifs(this))
 		return;
 
-	if (this.data.config.type == "mtwifi" && (this.primary_failed || this.wait_primary || this.state == "setup" || this.state == "teardown"))
+	if (this.data.config.type == "mtwifi" && (this.primary_failed || this.wait_primary ||
+	    this.state == "setup" || this.state == "teardown" || wdev_cur?.wdev == this))
 		return;
 	wdev_config_init(this);
 	this.setup();
@@ -906,6 +979,7 @@ function destroy()
 	this.dbg("destroy");
 	this.autostart = false;
 	this.delete = true;
+	delete this.readded;
 	primary_failed(this);
 	if (this.state != "down") {
 		this.stop();

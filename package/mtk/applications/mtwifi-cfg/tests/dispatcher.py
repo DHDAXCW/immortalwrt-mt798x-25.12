@@ -123,6 +123,24 @@ run(["setup bb"]);
 assert(!r.devices.bb.status().pending && !r.devices.bb.retry_setup_failed);
 print("ok - live sibling yields to a fresh primary completion and another card runs\\n");
 
+// A successful primary may have brought the waiter down. A second
+// untouched preflight cannot make the cached UP state public again.
+for (let fail in [75, 77]) {
+    call("reconf","bb");
+    step("setup bb",77 << 8);
+    assert(payload().mtwifi_waiters.bb);
+    step("setup zzz");
+    assert(payload().mtwifi_primary == "zzz");
+    step("setup bb",fail << 8);
+    let st = r.devices.bb.status();
+    assert(!st.up && !st.pending && st.retry_setup_failed && !global.job);
+    call("up","bb");
+    assert(!payload().mtwifi_primary);
+    run(["setup bb"]);
+    assert(r.devices.bb.status().up && !r.devices.bb.status().retry_setup_failed);
+}
+print("ok - a failed grant retry stays down until explicit setup succeeds\\n");
+
 call("reconf","bb");
 step("setup bb",77 << 8);
 dev.notify({args:{command:4,data:{retry:0}}});
@@ -248,6 +266,62 @@ w.config_start();
 dev=r.devices.zzz;
 run(["setup zzz"]);
 
+// The owner can be retired while the sibling preflight is still running.
+// Exercise both a restored UP snapshot and a first start, including a
+// second preflight which must NOT cause an unbounded retry.
+for (let remove in [false, true]) {
+    for (let fresh in [false, true]) {
+        for (let down in [false, true]) {
+            if (down) {
+                call("down","zzz");
+                run(["teardown zzz"]);
+            }
+            if (fresh) {
+                call("down","bb");
+                run(["teardown bb"]);
+                call("up","bb");
+            } else
+                call("reconf","bb");
+            if (remove)
+                dev.destroy();
+            else
+                dev.update({ ...dev.data, config:{...dev.data.config,disabled:true} });
+            step("setup bb",77 << 8);
+            if (!down) {
+                failedPeer();
+                step("teardown zzz",256);
+                failedPeer();
+                call("up","bb");
+                call("reconf","bb");
+                assert(!global.job);
+                failedPeer();
+                call("down","zzz");
+                step("teardown zzz");
+            }
+            assert(!r.devices.bb.status().up && !payload().mtwifi_primary);
+            step("setup bb",77 << 8);
+            assert(!global.job);
+            failedPeer();
+            call("up","bb");
+            run(["setup bb"]);
+            assert(r.devices.bb.status().up && !r.devices.bb.status().pending);
+            call("reconf","bb");
+            run(["setup bb"]);
+            if (remove) {
+                assert(!r.devices.zzz);
+                w.config_init({get_all:()=>data});
+                w.config_start();
+                dev=r.devices.zzz;
+            } else {
+                dev.update({ ...dev.data, config:{...dev.data.config,disabled:false} });
+                call("up","zzz");
+            }
+            run(["setup zzz"]);
+        }
+    }
+}
+print("ok - retirement before sibling preflight result, live or cold, cleanup barrier and bounded retry\\n");
+
 call("reconf","bb");
 step("setup bb",77 << 8);
 step("setup zzz",256);
@@ -318,6 +392,138 @@ step("setup zzz");
 assert(payload().mtwifi_primary=="zzz" && payload().config.channel=="36");
 run(["setup bb"]);
 print("ok - invalidated queued handoff keeps the latest config and rejects stale UP\\n");
+
+// A new in-flight config must not be swallowed by a preflight failure.
+// Once dispatched with that config a repeat failure is terminal.
+for (let fail in [75, 77]) {
+    let peer = r.devices.bb;
+    call("reconf","bb");
+    step("setup bb",77 << 8);
+    step("setup zzz");
+    assert(payload().mtwifi_primary == "zzz");
+    let channel = fail == 75 ? "44" : "52";
+    peer.update({...peer.data,config:{...peer.data.config,channel}});
+    step("setup bb",fail << 8);
+    assert(payload().config.channel == channel && !payload().mtwifi_primary);
+    step("setup bb",75 << 8);
+    assert(!global.job && peer.retry_setup_failed && !peer.status().up);
+    call("up","bb");
+    run(["setup bb"]);
+}
+call("reconf","bb");
+step("setup bb",77 << 8);
+call("reconf","other");
+step("setup zzz");
+let changing = r.devices.bb;
+changing.update({...changing.data,config:{...changing.data.config,channel:"40"}});
+step("setup other");
+assert(payload().config.channel == "40" && payload().mtwifi_primary == "zzz");
+run(["setup bb"]);
+changing.update({...changing.data,config:{type:"mtwifi"}});
+run(["setup bb"]);
+print("ok - queued and executing setups respect the latest config once\\n");
+
+// The owner may be explicitly stopped just before the preflight returns.
+call("reconf","bb");
+call("down","zzz");
+step("setup bb",77 << 8);
+run(["teardown zzz"]);
+failedPeer();
+call("up","zzz");
+step("setup zzz");
+assert(payload().mtwifi_primary=="zzz");
+run(["setup bb"]);
+call("reconf","bb");
+step("setup bb",77 << 8);
+step("setup zzz",75 << 8);
+failedPeer();
+call("up","zzz");
+run(["setup zzz","setup bb"]);
+print("ok - plain down or preserved owner failure releases only on fresh setup\\n");
+
+// Cancellation before dispatch must drop the pending job, including a
+// granted retry behind another card, and only tear down a previously live BSS.
+for (let owner in [true,false]) {
+    let name = owner ? "zzz" : "bb";
+    for (let cold in [true,false]) {
+        if (cold) {
+            call("down",name);
+            run(["teardown "+name]);
+        }
+        if (cold && !owner) call("up","bb");
+        else call("reconf","bb");
+        if (owner) {
+            call("reconf","other");
+            if (cold) call("up","zzz");
+            step("setup bb",77 << 8);
+        } else {
+            step("setup bb",77 << 8);
+            call("reconf","other");
+            step("setup zzz");
+        }
+        call("down",name);
+        step("setup other");
+        if (!cold) step("teardown "+name);
+        assert(!global.job && r.devices[name].state=="down");
+        call("up",name);
+        step("setup "+name);
+        if (owner) step("setup bb");
+        assert(!global.job);
+    }
+}
+print("ok - queued setup cancellation for both primary and secondary\\n");
+
+for (let pending in [true, false]) {
+    for (let late in [0,79]) {
+        let partial = {...data};
+        delete partial.zzz;
+        if (pending) call("reconf","bb");
+        w.config_init({get_all:()=>partial});
+        w.config_start();
+        if (!pending) assert(payload().mtwifi_removed_slot=="1:1");
+        w.config_init({get_all:()=>data});
+        w.config_start();
+        assert(r.devices.zzz == dev && !dev.delete && dev.autostart);
+        if (pending)
+            step("setup bb",77 << 8);
+        else
+            step("teardown zzz",late << 8);
+        if (pending || late) {
+            assert(!payload().mtwifi_removed_slot && payload().mtwifi_owner_slot=="1:1");
+            step("teardown zzz");
+        }
+        assert(payload().mtwifi_owner_slot=="1:1");
+        step("setup zzz");
+        if (pending) {
+            assert(payload().mtwifi_primary == "zzz");
+            step("setup bb");
+        }
+        assert(!global.job && dev.status().up && !dev.readded);
+    }
+}
+print("ok - same-slot re-add survives pending and already dispatched removal\\n");
+
+// A second update cannot redirect the cleanup to another slot.
+let saved_order = readfile("order.json"), moved = json(saved_order);
+let saved_card = moved.zzz;
+moved.zzz = moved.other;
+moved.other = saved_card;
+let without_owner = {...data};
+delete without_owner.zzz;
+w.config_init({get_all:()=>without_owner});
+w.config_init({get_all:()=>data});
+writefile("order.json",""+moved);
+w.config_init({get_all:()=>data});
+step("teardown zzz",79 << 8);
+assert(payload().mtwifi_owner_slot == "1:1" && dev.slot.card == 1);
+step("teardown zzz",256);
+assert(!global.job && dev.teardown_failed);
+writefile("order.json",saved_order);
+w.config_init({get_all:()=>data});
+call("up","zzz");
+assert(payload().mtwifi_owner_slot == "1:1");
+run(["teardown zzz","setup zzz"]);
+print("ok - remap cannot retarget same-owner cleanup\\n");
 
 // A handler may have reopened a later slot even if it sends UP before its
 // last failing command. No ordinary retries are safe at that point.

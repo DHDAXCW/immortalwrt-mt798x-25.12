@@ -145,6 +145,12 @@ function update_config(new_devices, mlo_vifs)
 		let dev = new_devices[name];
 		let cur_dev = wireless.devices[name];
 		if (cur_dev) {
+			// Do not retarget an outstanding removal to a different owner.
+			if ((cur_dev.delete || cur_dev.readded) && cur_dev.data.config.type == "mtwifi" &&
+			    (dev.config.type != "mtwifi" || !cur_dev.slot ||
+			     cur_dev.slot.card != wireless.order[name]?.card ||
+			     cur_dev.slot.slot != wireless.order[name]?.slot))
+				continue;
 			cur_dev.slot = wireless.order[name];
 			cur_dev.update(dev);
 			continue;
