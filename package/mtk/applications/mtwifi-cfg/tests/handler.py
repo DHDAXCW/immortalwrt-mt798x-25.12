@@ -37,6 +37,8 @@ cases = [
     ("setup", 75, 0, 0, 0, 75, "setup"),
     ("setup", 77, 0, 0, 0, 77, "setup"),
     ("setup", 78, 0, 0, 0, 78, "setup"),
+    ("setup", 137, 0, 0, 0, 78, "setup"),
+    ("setup", 143, 0, 0, 0, 78, "setup"),
     ("setup", 1, 0, 0, 0, 1, "setup failed"),
     ("setup", 0, 1, 1, 0, 78, "setup unwind"),
     ("setup", 0, 1, 0, 0, 1, "setup unwind failed"),

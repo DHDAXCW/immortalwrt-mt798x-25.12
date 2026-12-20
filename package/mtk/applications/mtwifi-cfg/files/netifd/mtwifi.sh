@@ -137,6 +137,9 @@ mtwifi_setup_locked() {
 	case "$result" in
 		75|77|78) return "$result" ;;
 	esac
+	# A killed Lua child may have reopened a later slot. The shell
+	# interprets its signal as 128 + signo, not as a waitpid signal.
+	[ "$result" -lt 128 ] || return 78
 	if [ "$result" != 0 ]; then
 		wireless_setup_failed "MTWIFI_CFG_SETUP_FAILED"
 		return 1

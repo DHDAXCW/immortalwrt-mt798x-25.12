@@ -132,6 +132,15 @@ function update_config(new_devices, mlo_vifs)
 			wireless.devices[name].destroy();
 
 	wireless.order = mtwifi_order(new_devices);
+	// A temporary failure reading L1 must not erase a dependency in
+	// flight. Keep a known mapping for surviving MTK radios only.
+	if (!length(wireless.order)) {
+		for (let name, dev in new_devices) {
+			let previous = wireless.devices[name];
+			if (dev.config.type == "mtwifi" && previous?.slot)
+				wireless.order[name] = previous.slot;
+		}
+	}
 	for (let name in ordered_names(new_devices)) {
 		let dev = new_devices[name];
 		let cur_dev = wireless.devices[name];

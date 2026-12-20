@@ -147,12 +147,93 @@ function wdev_config_init(wdev)
 		wdev.handler_data[wdev.name] = prev[wdev.name];
 }
 
+function wdev_proc_reset(wdev)
+{
+	if (wdev.proc_timer) {
+		wdev.proc_timer.cancel();
+		delete wdev.proc_timer;
+	}
+
+	wdev.procs = [];
+}
+
+function __wdev_proc_check(wdev, proc)
+{
+	if (netifd.process_check(proc.pid, proc.exe))
+		return;
+
+	wdev.dbg(`process ${proc.exe}(${proc.pid}) no longer active`);
+	wdev.teardown();
+	return true;
+}
+
+function wdev_proc_check(wdev)
+{
+	// A shared WEXT reload stops sibling authenticators before reconf.
+	if (wdev.data.config.type == "mtwifi" && (wdev.primary_failed || wdev.wait_primary || wdev_cur?.wdev.data.config.type == "mtwifi"))
+		return;
+	for (let proc in wdev.procs)
+		if (__wdev_proc_check(wdev, proc))
+			break;
+}
+
+function wdev_proc_add(wdev, data)
+{
+	if (!data.pid || !data.exe)
+		return;
+
+	push(wdev.procs, data);
+
+	if (!wdev.proc_timer)
+		wdev.proc_timer = uloop.interval(1000, () => wdev_proc_check(wdev));
+}
+
+
+function restore_previous(wdev, previous)
+{
+	wdev.state = previous.state;
+	wdev.handler_data = previous.data;
+	wdev.handler_config = previous.config;
+	for (let proc in previous.procs)
+		wdev_proc_add(wdev, proc);
+}
+
+// Do not keep an UP snapshot or an indefinite pending result after the
+// primary stops making progress. Keep handler_data internally for a later
+// ordered shutdown. Only a fresh primary completion can resume this attempt.
+function primary_failed(wdev)
+{
+	if (wdev.data.config.type != "mtwifi" || wdev.slot?.slot != 1)
+		return;
+	for (let _, peer in netifd.wireless.devices) {
+		if (peer.wait_primary != wdev.name && peer.primary_ready != wdev.name &&
+		    !(peer.deferred && peer.slot?.card == wdev.slot.card))
+			continue;
+		// Invalidation can arrive between release and actual dispatch.
+		// Drop only a queued retry, never a teardown or a live process.
+		if (peer.primary_ready && wdev_handler[peer.name]?.op == "setup") {
+			delete wdev_handler[peer.name];
+			let previous = peer.previous;
+			delete peer.previous;
+			if (previous)
+				restore_previous(peer, previous);
+		}
+		delete peer.wait_primary;
+		delete peer.deferred;
+		delete peer.primary_ready;
+		peer.primary_failed = wdev.name;
+		peer.retry_setup_failed = true;
+		peer.config_change = true;
+	}
+}
+
 function wdev_teardown_cb(wdev, status)
 {
 	delete wdev.cleanup_retrying;
 	if (wdev.data.config.type == "mtwifi" && status) {
 		wdev.teardown_failed = true;
 		wdev.retry_setup_failed = true;
+		primary_failed(wdev);
 		netifd.log(netifd.L_NOTICE, `wireless: ${wdev.name}: teardown failed, cleanup required\n`);
 		return;
 	}
@@ -185,7 +266,17 @@ function run_handler_cb(job, status)
 	job.timeout?.cancel();
 	wdev_cur = null;
 	handler_timer.set(1);
-	job.cb(job.wdev, job.timed_out ? 1 : status);
+	// A killed wrapper can have a child still inside the shared driver
+	// operation under fd 9. We have no proof that later slots were undone.
+	if (job.timed_out)
+		status = 1 << 8;
+	if (job.wdev.data.config.type == "mtwifi" && (job.timed_out || (status & 127))) {
+		if (job.op == "setup")
+			status = MTWIFI_UNWIND_FAILED;
+		else
+			job.wdev.unwind_failed = true;
+	}
+	job.cb(job.wdev, status);
 }
 
 function run_handler_timeout(job)
@@ -249,6 +340,8 @@ function defer_for_hotplug(wdev)
 		wdev.state = "down";
 		delete wdev.previous;
 		wdev.deferred = true;
+		if (peer.retry_setup_failed || peer.teardown_failed)
+			primary_failed(peer);
 		return true;
 	}
 	return false;
@@ -281,7 +374,8 @@ function run_next_handler()
 			if (job.op == "setup" && wdev.slot?.slot == 1) {
 				let waiters = {};
 				for (let name, peer in netifd.wireless.devices)
-					if (peer.wait_primary == wdev.name && peer.slot?.card == wdev.slot.card)
+					if ((peer.wait_primary == wdev.name || peer.primary_failed == wdev.name) &&
+					    peer.slot?.card == wdev.slot.card)
 						waiters[name] = true;
 				if (length(waiters))
 					config.mtwifi_waiters = waiters;
@@ -301,7 +395,7 @@ function run_next_handler()
 		if (job.task)
 			job.timeout = uloop.timer(DEFAULT_SCRIPT_TIMEOUT, () => run_handler_timeout(job));
 		else
-			run_handler_cb(job, 1);
+			run_handler_cb(job, 1 << 8);
 	}
 
 	if (!wdev_cur && !length(wdev_handler))
@@ -317,57 +411,6 @@ function run_handler(wdev, op, cb)
 	};
 
 	run_next_handler();
-}
-
-function wdev_proc_reset(wdev)
-{
-	if (wdev.proc_timer) {
-		wdev.proc_timer.cancel();
-		delete wdev.proc_timer;
-	}
-
-	wdev.procs = [];
-}
-
-function __wdev_proc_check(wdev, proc)
-{
-	if (netifd.process_check(proc.pid, proc.exe))
-		return;
-
-	wdev.dbg(`process ${proc.exe}(${proc.pid}) no longer active`);
-	wdev.teardown();
-	return true;
-}
-
-function wdev_proc_check(wdev)
-{
-	// A shared WEXT reload stops sibling authenticators before reconf.
-	if (wdev.data.config.type == "mtwifi" && (wdev.wait_primary || wdev_cur?.wdev.data.config.type == "mtwifi"))
-		return;
-	for (let proc in wdev.procs)
-		if (__wdev_proc_check(wdev, proc))
-			break;
-}
-
-function wdev_proc_add(wdev, data)
-{
-	if (!data.pid || !data.exe)
-		return;
-
-	push(wdev.procs, data);
-
-	if (!wdev.proc_timer)
-		wdev.proc_timer = uloop.interval(1000, () => wdev_proc_check(wdev));
-}
-
-
-function restore_previous(wdev, previous)
-{
-	wdev.state = previous.state;
-	wdev.handler_data = previous.data;
-	wdev.handler_config = previous.config;
-	for (let proc in previous.procs)
-		wdev_proc_add(wdev, proc);
 }
 
 // The Lua preflight runs before ifdown and DAT publication. Keep the
@@ -386,6 +429,10 @@ function defer_for_primary(wdev)
 			continue;
 
 		wdev.wait_primary = name;
+		if (owner.waiting_for_netdev && owner.retry_setup_failed) {
+			primary_failed(owner);
+			return true;
+		}
 		if (owner.state == "up")
 			owner.update();
 		else if (owner.state == "down" && !owner.waiting_for_netdev)
@@ -400,8 +447,9 @@ function primary_done(wdev)
 	for (let _, peer in netifd.wireless.devices) {
 		if (peer.slot?.card != wdev.slot.card || !peer.autostart || peer.delete || peer.data.config.disabled)
 			continue;
-		if (peer.wait_primary == wdev.name) {
+		if (peer.wait_primary == wdev.name || peer.primary_failed == wdev.name) {
 			delete peer.wait_primary;
+			delete peer.primary_failed;
 			peer.primary_ready = wdev.name;
 			peer.update();
 		} else if (peer.deferred)
@@ -413,33 +461,41 @@ function wdev_setup_cb(wdev, status)
 {
 	let previous = wdev.previous;
 	delete wdev.previous;
-	if (wdev.data.config.type == "mtwifi" && status == MTWIFI_UNWIND_FAILED) {
+	if (wdev.data.config.type == "mtwifi" &&
+	    (status == MTWIFI_UNWIND_FAILED || (status && wdev.state == "up"))) {
 		// The target was touched and is not known to be up. Preserve its
 		// cleanup dependency even on cancel, removal and quick down/up.
 		if (previous?.state == "up")
 			wdev.handler_data = previous.data;
 		wdev.state = "teardown";
 		wdev.teardown_failed = wdev.retry_setup_failed = wdev.unwind_failed = true;
+		primary_failed(wdev);
 		netifd.log(netifd.L_NOTICE, `wireless: ${wdev.name}: sibling still active, ordered cleanup required\n`);
 		return;
 	}
-	if (wdev.slot?.slot == 1) {
+	if (wdev.data.config.type == "mtwifi" && wdev.slot?.slot == 1) {
 		wdev.waiting_for_netdev = status == MTWIFI_WAITING_FOR_NETDEV;
-		if (!status && wdev.state == "up" && wdev.autostart && !wdev.config_change && !wdev.cancel_setup)
+		if (!status && wdev.state == "up" && wdev.autostart && !wdev.data.config.disabled &&
+		    !wdev.config_change && !wdev.cancel_setup)
 			primary_done(wdev);
 	}
-	if ((status == MTWIFI_UNTOUCHED || status == MTWIFI_NEEDS_PRIMARY) &&
+	if (wdev.data.config.type == "mtwifi" &&
+	    (status == MTWIFI_UNTOUCHED || status == MTWIFI_NEEDS_PRIMARY) &&
 	    previous && !wdev.cancel_setup && wdev.autostart) {
 		let retry = !!wdev.handler_config.mtwifi_primary;
 		restore_previous(wdev, previous);
 		if (status == MTWIFI_NEEDS_PRIMARY && !retry && defer_for_primary(wdev))
 			return;
 		wdev.retry_setup_failed = true;
+		primary_failed(wdev);
 		netifd.log(netifd.L_NOTICE, `wireless: ${wdev.name}: unable to restart safely, preserving radio\n`);
 		return;
 	}
 	if (wdev.data.config.type == "mtwifi" &&
-	    (wdev.cancel_setup || !wdev.autostart || (wdev.state == "up" && status))) {
+	    (wdev.cancel_setup || !wdev.autostart)) {
+		// An untouched preflight does not certify that later slots are down.
+		if (status == MTWIFI_UNTOUCHED || status == MTWIFI_NEEDS_PRIMARY)
+			wdev.unwind_failed = true;
 		wdev.teardown();
 		return;
 	}
@@ -453,8 +509,10 @@ function wdev_setup_cb(wdev, status)
 
 	if (wdev.retry > 0)
 		wdev.retry--;
-	else
+	else {
 		wdev.retry_setup_failed = true;
+		primary_failed(wdev);
+	}
 
 	wdev.teardown();
 }
@@ -465,7 +523,8 @@ function setup()
 		return;
 
 	this.dbg("setup, state=" + this.state);
-	if (!this.autostart || this.retry_setup_failed || this.wait_primary)
+	if (!this.autostart || this.retry_setup_failed || this.wait_primary ||
+	    (this.data.config.type == "mtwifi" && this.data.config.disabled))
 		return;
 
 	if (this.data.config.type == "mtwifi")
@@ -550,11 +609,21 @@ function update(data)
 
 	if (data) {
 		this.data = data;
-		this.ifindex_cache = {};
-		delete this.retry_setup_failed;
 		delete this.delete;
+		if (data.config.type == "mtwifi" && data.config.disabled) {
+			this.config_change = true;
+			let autostart = this.autostart;
+			this.stop();
+			this.autostart = autostart;
+			return;
+		}
+		this.ifindex_cache = {};
 	}
 
+	if (this.primary_failed) {
+		this.config_change = true;
+		return;
+	}
 	wdev_reset(this);
 	this.config_change = true;
 	if (this.teardown_failed) return this.teardown();
@@ -568,11 +637,13 @@ function start()
 
 	this.dbg("start, state=" + this.state);
 	this.autostart = true;
+	if (this.primary_failed || (this.data.config.type == "mtwifi" && this.data.config.disabled))
+		return;
 
 	wdev_reset(this);
 	if (this.teardown_failed) return this.teardown();
 
-	if (this.state != "down")
+	if (this.state != "down" || this.wait_primary)
 		return;
 
 	if (wdev_update_disabled_vifs(this))
@@ -586,9 +657,9 @@ function retry_setup()
 	if (this.delete)
 		return;
 
-	if (this.wait_primary) {
-		let owner = netifd.wireless.devices[this.wait_primary];
-		if (owner?.state == "down" && owner.autostart && !owner.delete)
+	if (this.wait_primary || this.primary_failed) {
+		let owner = netifd.wireless.devices[this.wait_primary ?? this.primary_failed];
+		if (owner?.state == "down" && owner.autostart && !owner.delete && !owner.data.config.disabled)
 			owner.start();
 		return;
 	}
@@ -603,6 +674,8 @@ function stop()
 {
 	this.dbg("stop, state=" + this.state);
 	this.autostart = false;
+	primary_failed(this);
+	delete this.primary_failed;
 	delete this.deferred;
 	delete this.wait_primary;
 	delete this.primary_ready;
@@ -623,7 +696,7 @@ function check()
 	if (!wdev_update_disabled_vifs(this))
 		return;
 
-	if (this.data.config.type == "mtwifi" && (this.wait_primary || this.state == "setup" || this.state == "teardown"))
+	if (this.data.config.type == "mtwifi" && (this.primary_failed || this.wait_primary || this.state == "setup" || this.state == "teardown"))
 		return;
 	wdev_config_init(this);
 	this.setup();
@@ -635,7 +708,8 @@ function wdev_mark_up(wdev)
 	if (wdev.state != "setup")
 		return;
 
-	if (wdev.data.config.type == "mtwifi" && (wdev.cancel_setup || !wdev.autostart))
+	if (wdev.data.config.type == "mtwifi" && (wdev.cancel_setup || !wdev.autostart ||
+	    wdev_cur?.wdev != wdev || wdev_cur.op != "setup"))
 		return ubus.STATUS_INVALID_ARGUMENT;
 
 	for (let section, data in wdev.handler_data) {
@@ -720,7 +794,9 @@ function notify(req)
 
 function hotplug(name, add)
 {
-	if (add && this.data.config.type == "mtwifi" && (this.state != "up" || !this.autostart)) return;
+	if (add && this.data.config.type == "mtwifi" &&
+	    (this.state != "up" || !this.autostart || this.primary_failed || this.wait_primary))
+		return;
 	let dev = name;
 	let m = match(name, /(.+)\.sta.+/);
 	if (m)
@@ -746,7 +822,7 @@ function get_status_data(wdev, vif, parent_vif)
 		section: vif.name,
 		config: vif.config
 	};
-	if (hdata && hdata.ifname)
+	if (hdata && hdata.ifname && !wdev.wait_primary && !wdev.primary_failed && !wdev.teardown_failed)
 		data.ifname = hdata.ifname;
 	return data;
 }
@@ -780,7 +856,7 @@ function status()
 		});
 	}
 	return {
-		up: this.state == "up",
+		up: this.state == "up" && !this.wait_primary && !this.primary_failed,
 		pending: !!this.wait_primary || !!this.deferred || this.state == "setup" || (this.state == "teardown" && !this.teardown_failed),
 		teardown_failed: !!this.teardown_failed,
 		autostart: this.autostart,
@@ -796,6 +872,7 @@ function destroy()
 	this.dbg("destroy");
 	this.autostart = false;
 	this.delete = true;
+	primary_failed(this);
 	if (this.state != "down") {
 		this.stop();
 		return;

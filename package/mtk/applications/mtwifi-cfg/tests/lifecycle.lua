@@ -232,6 +232,24 @@ local function test(name, fn)
     print("ok - " .. name)
 end
 
+test("a Lua exception requires checked unwind even when the shell survives", function()
+    local read, exit, decode = io.read, os.exit, package.loaded.cjson.decode
+    local status
+    arg = {"setup"}
+    io.read = function() return "{}" end
+    os.exit = function(code) status = code; error("exit") end
+    package.loaded.cjson.decode = function()
+        return {device = "MT7990_1_2", config = {}, interfaces = {}}
+    end
+    local band = package.loaded.l1dat_parser.device_band
+    package.loaded.l1dat_parser.device_band = function() error("driver exception") end
+    local completed = pcall(load)
+    io.read, os.exit, package.loaded.cjson.decode = read, exit, decode
+    package.loaded.l1dat_parser.device_band = band
+    arg = {}
+    assert(not completed and status == 78)
+end)
+
 local all = "ra0=1 rai0=1 rax0=1"
 test("prefer main AP, skip confirmed setters, retry changed interface", function()
     devices.apclii0 = 14

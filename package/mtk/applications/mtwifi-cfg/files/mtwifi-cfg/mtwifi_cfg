@@ -1722,7 +1722,12 @@ local action = {
     ["setup"] = function()
         local argv = io.read()
         if not argv then os.exit(1) end
-        local ok, reason = mtwifi_cfg_setup(argv)
+        -- If the setup aborted during rollback, its radio state is unknown.
+        local completed, ok, reason = pcall(mtwifi_cfg_setup, argv)
+        if not completed then
+            nixio.syslog("err", "mtwifi-cfg: unexpected setup error, ordered cleanup required")
+            os.exit(78)
+        end
         if not ok then os.exit(reason or 1) end
     end
 }
