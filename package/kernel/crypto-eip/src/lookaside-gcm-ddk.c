@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* One outstanding command on the private ring. Never DMA to caller memory. */
+#include <crypto/algapi.h>
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -16,6 +17,16 @@ struct gcm_dma {
 	DMABuf_HostAddress_t host;
 	unsigned int size;
 };
+
+/* Ring 1 has one producer and one in-flight command under mtk_eip_sa_lock.
+ * Retain only its private DMA objects. Never retain a request, SG or key
+ * pointer, and never deliver data from a late completion to the caller.
+ */
+static struct {
+	struct gcm_dma sa, token, input, output;
+	void *cookie;
+	unsigned int expected;
+} late;
 
 static int dma_new(struct gcm_dma *buf, unsigned int bank, unsigned int size)
 {
@@ -37,12 +48,29 @@ static int dma_new(struct gcm_dma *buf, unsigned int bank, unsigned int size)
 	return 0;
 }
 
-static void dma_drop(struct gcm_dma *buf)
+static bool dma_drop(struct gcm_dma *buf)
 {
-	if (buf->size) {
-		memzero_explicit(buf->host.p, buf->size);
-		DMABuf_Release(buf->handle);
-	}
+	if (!buf->size)
+		return true;
+	memzero_explicit(buf->host.p, buf->size);
+	if (DMABuf_Release(buf->handle) != DMABUF_STATUS_OK)
+		return false;
+	buf->size = 0;
+	return true;
+}
+
+/* Only after all DMA has finished and the SA has been retired. Clean
+ * other independent buffers even if one allocator reports a bad handle.
+ */
+static bool dma_retire(struct gcm_dma *output, struct gcm_dma *input,
+		       struct gcm_dma *token, struct gcm_dma *sa)
+{
+	bool ok = dma_drop(output);
+
+	ok &= dma_drop(input);
+	ok &= dma_drop(token);
+	ok &= dma_drop(sa);
+	return ok;
 }
 
 /* The DDK strips E14 and its low-byte detail when decoding the primary
@@ -57,6 +85,52 @@ static bool gcm_auth_error(const u32 *token, unsigned int raw, unsigned int deta
 		return false;
 
 	return (raw & BIT(14)) ? detail == 0x4f : !detail;
+}
+
+/* PEC returns User_p from a software FIFO. Also compare the independent
+ * seven-bit EIP-96 output identifier on a late packet. Use 1..113 to
+ * avoid both zero and the reserved 0x76 ring race marker. This short
+ * identifier supplements the private ring and full authenticated data.
+ */
+static unsigned int rx_app_id(void *cookie)
+{
+	return (unsigned long)cookie % 113 + 1;
+}
+
+static int check_result(const PEC_ResultDescriptor_t *result, u32 *output,
+			const char *op, unsigned int expected,
+			bool decrypt, bool invalidate, unsigned int app_id)
+{
+	IOToken_Output_Dscr_Ext_t out_ext = {};
+	IOToken_Output_Dscr_t out = { .Ext_p = &out_ext };
+	unsigned int overflow;
+
+	if (IOToken_Parse(output, &out) <= 0) {
+		pr_warn_ratelimited("EIP GCM: %s output token parse failed\n", op);
+		return -EIO;
+	}
+	if (app_id && out.AppID != app_id) {
+		pr_err("EIP GCM: late RX output identifier mismatch\n");
+		return -EIO;
+	}
+	overflow = (result->Status1 >> 20) & 3;
+	if (overflow || out_ext.CfyErrors || out_ext.ExtErrors || out.ErrorCode) {
+		if (decrypt && !invalidate && !overflow && !out_ext.CfyErrors &&
+		    gcm_auth_error(output, out.ErrorCode, out_ext.ExtErrors))
+			return -EBADMSG;
+		pr_warn_ratelimited("EIP GCM: %s result overflow=%x engine=%x cfy=%x ext=%x\n",
+				    op, overflow, out.ErrorCode,
+				    out_ext.CfyErrors, out_ext.ExtErrors);
+		return -EIO;
+	}
+	if (!invalidate && (result->DstPkt_ByteCount != expected ||
+			    out.OutPacket_ByteCount != expected)) {
+		pr_warn_ratelimited("EIP GCM: %s length expected=%u dst=%u token=%u\n",
+				    op, expected, result->DstPkt_ByteCount,
+				    out.OutPacket_ByteCount);
+		return -EIO;
+	}
+	return 0;
 }
 
 /* -ETIMEDOUT means DMA ownership is uncertain. Invalidation must itself
@@ -74,19 +148,23 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 		.InPacket_ByteCount = cmd->SrcPkt_ByteCount,
 		.Ext_p = &ext, .TknHdrWordInit = header,
 	};
-	IOToken_Output_Dscr_Ext_t out_ext = {};
-	IOToken_Output_Dscr_t out = { .Ext_p = &out_ext };
 	u32 input[IOTOKEN_IN_WORD_COUNT_IL] = {}, output[IOTOKEN_OUT_WORD_COUNT_IL] = {};
 	PEC_ResultDescriptor_t result = { .OutputToken_p = output };
 	PEC_Status_t status;
-	unsigned int count = 0, overflow;
-	ktime_t deadline, spin_until, now;
+	unsigned int count = 0;
+	ktime_t deadline, spin_until, now, started;
 	bool final_poll = false;
+	unsigned int polls = 0, busy = 0;
 	static unsigned long sequence;
 	const char *op = invalidate ? "invalidate" : decrypt ? "decrypt" : "encrypt";
 
 	BUILD_BUG_ON(GCM_RING == PEC_INTERFACE_ID || GCM_RING >= PEC_MAX_INTERFACE_NUM ||
 		     GCM_RING == PEC_INLINE_INTERFACE || GCM_RING == PEC_REDIRECT_INTERFACE);
+	if (unlikely(!++sequence))
+		sequence++;
+	cmd->User_p = (void *)sequence;
+	if (done->allow_drain && !invalidate && decrypt)
+		in.AppID = rx_app_id(cmd->User_p);
 	if (IOToken_InWordCount_Get() > ARRAY_SIZE(input) ||
 	    IOToken_OutWordCount_Get() > ARRAY_SIZE(output) ||
 	    IOToken_Create(&in, input) <= 0) {
@@ -94,7 +172,6 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 		return -EIO;
 	}
 	cmd->InputToken_p = input;
-	cmd->User_p = (void *)++sequence;
 	/* PEC can report OK with zero accepted descriptors. Retry only
 	 * before ownership transfers, never replay a submitted record. */
 	deadline = ktime_add_ms(ktime_get(), 50);
@@ -114,19 +191,25 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 	}
 	if (!invalidate)
 		done->submitted = true;
-	now = ktime_get();
-	deadline = ktime_add_ms(now, 50);
-	spin_until = ktime_add_us(now, 4);
+	started = ktime_get();
+	deadline = ktime_add_ms(started, 50);
+	spin_until = ktime_add_us(started, 4);
 	/* A descheduled poller can wake after the deadline with a valid
 	 * completion already queued. Always check the ring before giving up.
 	 */
 	for (;;) {
 		count = 0;
 		status = PEC_Packet_Get(GCM_RING, &result, 1, &count);
+		polls++;
+		if (status == PEC_STATUS_BUSY)
+			busy++;
 		if (count || (status != PEC_STATUS_BUSY && status != PEC_STATUS_OK))
 			break;
 		if (final_poll) {
 			done->timeout = true;
+			if (done->allow_drain && !busy && status == PEC_STATUS_OK &&
+			    !invalidate && decrypt && done->submitted && !late.cookie)
+				done->drainable = true;
 			break;
 		}
 		now = ktime_get();
@@ -144,32 +227,16 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 			usleep_range(10, 30);
 	}
 	if (status != PEC_STATUS_OK || count != 1 || result.User_p != cmd->User_p) {
-		pr_err("EIP GCM: %s completion status=%d count=%u cookie_ok=%d\n",
-		       op, status, count, result.User_p == cmd->User_p);
+		if (count)
+			pr_err("EIP GCM: %s completion status=%d count=%u cookie_ok=%d\n",
+			       op, status, count, result.User_p == cmd->User_p);
+		else
+			pr_err("EIP GCM: %s empty status=%d timeout=%d polls=%u busy=%u elapsed_us=%lld\n",
+			       op, status, done->timeout, polls, busy,
+			       ktime_us_delta(ktime_get(), started));
 		return -ETIMEDOUT;
 	}
-	if (IOToken_Parse(output, &out) <= 0) {
-		pr_warn_ratelimited("EIP GCM: %s output token parse failed\n", op);
-		return -EIO;
-	}
-	overflow = (result.Status1 >> 20) & 3;
-	if (overflow || out_ext.CfyErrors || out_ext.ExtErrors || out.ErrorCode) {
-		if (decrypt && !invalidate && !overflow && !out_ext.CfyErrors &&
-		    gcm_auth_error(output, out.ErrorCode, out_ext.ExtErrors))
-			return -EBADMSG;
-		pr_warn_ratelimited("EIP GCM: %s result overflow=%x engine=%x cfy=%x ext=%x\n",
-				    op, overflow, out.ErrorCode,
-				    out_ext.CfyErrors, out_ext.ExtErrors);
-		return -EIO;
-	}
-	if (!invalidate && (result.DstPkt_ByteCount != expected ||
-			    out.OutPacket_ByteCount != expected)) {
-		pr_warn_ratelimited("EIP GCM: %s length expected=%u dst=%u token=%u\n",
-				    op, expected, result.DstPkt_ByteCount,
-				    out.OutPacket_ByteCount);
-		return -EIO;
-	}
-	return 0;
+	return check_result(&result, output, op, expected, decrypt, invalidate, 0);
 }
 
 int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
@@ -281,12 +348,22 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 		}
 	}
 	if (rc) {
-		/* Fail closed. One bounded quarantine until reboot. No subsequent
-		 * request may touch the ring, or tear down its underlying DDK.
+		/* Pin the DDK until ownership is proven. Only a known, accepted
+		 * RX packet with an empty result queue is eligible for drain.
 		 */
 		__module_get(THIS_MODULE);
-		pr_err("EIP GCM: ring %d quarantined at %s (%d), reboot required\n",
-		       GCM_RING, stage, rc);
+		if (done->drainable) {
+			late.sa = sa;
+			late.token = token;
+			late.input = input;
+			late.output = output;
+			late.cookie = cmd.User_p;
+			late.expected = dst;
+			pr_warn("EIP GCM: isolating ring %d for late RX\n", GCM_RING);
+		} else {
+			pr_err("EIP GCM: ring %d quarantined at %s (%d), reboot required\n",
+			       GCM_RING, stage, rc);
+		}
 		kfree_sensitive(context);
 		done->quarantine = true;
 		/* Never turn a rejected record into a retryable device error. */
@@ -309,9 +386,60 @@ failed:
 	pr_warn_ratelimited("EIP GCM: %s status=%d\n", stage, rc);
 free:
 	kfree_sensitive(context);
-	dma_drop(&output);
-	dma_drop(&input);
-	dma_drop(&token);
-	dma_drop(&sa);
+	if (!dma_retire(&output, &input, &token, &sa)) {
+		/* A successful in-place operation has already consumed its
+		 * input. Isolate the allocator without repeating this record.
+		 */
+		__module_get(THIS_MODULE);
+		done->quarantine = true;
+		pr_err("EIP GCM: DMA release failed, ring %d quarantined\n", GCM_RING);
+	}
 	return ret;
+}
+
+/* One nonblocking read per invocation. A late result must pass the same
+ * token checks as the original plus the saved side-channel identity.
+ * No packet is resubmitted. Only the mandatory SA invalidation is new.
+ */
+int mtk_gcm_drain_late(const u8 *plain, unsigned int len)
+{
+	u32 output[IOTOKEN_OUT_WORD_COUNT_IL] = {};
+	PEC_ResultDescriptor_t result = { .OutputToken_p = output };
+	PEC_CommandDescriptor_t inv = { .SA_Handle1 = late.sa.handle };
+	struct mtk_gcm_completion done = {};
+	PEC_Status_t status;
+	unsigned int count = 0;
+	int ret;
+
+	if (!late.cookie || !mtk_gcm_draining() || !plain || len != late.expected)
+		return -EIO;
+	status = PEC_Packet_Get(GCM_RING, &result, 1, &count);
+	if (status == PEC_STATUS_OK && !count)
+		return -EAGAIN;
+	if (status != PEC_STATUS_OK || count != 1 || result.NumParticles != 1 ||
+	    result.User_p != late.cookie ||
+	    !DMABuf_Handle_IsSame(&result.SrcPkt_Handle, &late.input.handle) ||
+	    !DMABuf_Handle_IsSame(&result.DstPkt_Handle, &late.output.handle))
+		return -EIO;
+	ret = check_result(&result, output, "late RX", late.expected, true, false,
+			   rx_app_id(late.cookie));
+	if (ret)
+		return ret;
+	if (crypto_memneq(plain, late.output.host.p, len))
+		return -EIO;
+	if (!mtk_gcm_draining())
+		return -EIO;
+	/* Once a packet was consumed, even a busy INV_TR is terminal.
+	 * Reserve -EAGAIN strictly for an empty result queue.
+	 */
+	if (execute(&inv, 0, true, 0, false, &done))
+		return done.timeout ? -ETIMEDOUT : -EIO;
+	if (!mtk_gcm_draining() ||
+	    PEC_SA_UnRegister(GCM_RING, late.sa.handle, DMABuf_NULLHandle,
+			      DMABuf_NULLHandle) != PEC_STATUS_OK)
+		return -EIO;
+	if (!dma_retire(&late.output, &late.input, &late.token, &late.sa))
+		return -EIO;
+	memset(&late, 0, sizeof(late));
+	return 0;
 }

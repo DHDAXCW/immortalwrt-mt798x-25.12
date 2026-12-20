@@ -2,6 +2,7 @@
 /* Explicit opt-in record AEAD. Never compete for generic gcm(aes). */
 #include <crypto/aes.h>
 #include <crypto/internal/aead.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -13,17 +14,23 @@
 #define TAG_SIZE 16
 #define QUEUE_DEPTH 32
 
-enum state { OFF, TESTING, READY, FAILED, RESET, QUARANTINE };
+enum state { OFF, TESTING, READY, FAILED, RESET, QUARANTINE, DRAINING };
 static atomic_t state = ATOMIC_INIT(OFF);
 static atomic_t pending;
 static atomic64_t enc, dec, bytes, bad_tag, faults, rejected;
-static struct workqueue_struct *queue;
+static struct workqueue_struct *queue, *drain_queue;
 static bool registered, managed_registered, tls_registered;
 static atomic64_t tls_records, tls_bytes, tls_cpu, tls_busy;
 static bool tls_rx_registered;
 static atomic64_t tls_rx_records, tls_rx_bytes, tls_rx_cpu, tls_rx_busy;
 static atomic64_t tls_rx_inline, tls_rx_bad;
 static atomic64_t dma_timeouts, quarantines, rx_queue_full;
+static bool late_rx_drain;
+module_param(late_rx_drain, bool, 0444);
+MODULE_PARM_DESC(late_rx_drain, "Validate and drain an overdue TLS RX completion (off by default)");
+static atomic_t late_active;
+static atomic64_t late_attempts, late_restored, late_failed, late_bad;
+
 static bool prefer_hw;
 static atomic64_t tx_bytes, rx_bytes, software, recovered, sw_bad_tag, sw_errors;
 module_param(prefer_hw, bool, 0600);
@@ -42,6 +49,8 @@ static int show_stats(char *buf, const struct kernel_param *kp)
 {
 	static const char * const names[] = {
 		"off", "testing", "ready", "failed", "reset", "quarantine",
+		/* Keep old readers fail-closed while the ring is isolated. */
+		[DRAINING] = "quarantine",
 	};
 
 	return sysfs_emit(buf, "%s %lld %lld %lld %lld %lld %lld %d\n",
@@ -106,6 +115,22 @@ struct gcm_request {
 	bool decrypt;
 };
 
+bool mtk_gcm_draining(void)
+{
+	return atomic_read(&state) == DRAINING;
+}
+
+static int show_late(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%u %lld %lld %lld %lld\n", atomic_read(&late_active),
+			  atomic64_read(&late_attempts), atomic64_read(&late_restored),
+			  atomic64_read(&late_failed), atomic64_read(&late_bad));
+}
+
+static const struct kernel_param_ops late_ops = { .get = show_late };
+module_param_cb(gcm_late_stats, &late_ops, NULL, 0444);
+MODULE_PARM_DESC(gcm_late_stats, "Active, attempts, restored, failed, late RX hardware tag failures");
+
 static int expand(struct mtk_gcm_key *k, const u8 *key, unsigned int len)
 {
 	struct crypto_aes_ctx aes;
@@ -160,9 +185,11 @@ static bool tls_rx(struct aead_request *req)
  */
 static int run_sg(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 		  unsigned int aad, unsigned int len, bool decrypt,
-		  struct mtk_gcm_sg *sg, bool nonblock)
+		  struct mtk_gcm_sg *sg, bool nonblock, bool *drain)
 {
-	struct mtk_gcm_completion done = {};
+	struct mtk_gcm_completion done = {
+		.allow_drain = drain_queue && nonblock && drain && decrypt,
+	};
 	int ret = -EIO;
 
 	/* Avoid queuing TCP readers behind XFRM, TX or another reader. */
@@ -176,11 +203,21 @@ static int run_sg(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 		 * Preserve a tag rejection even when retiring the SA also fails.
 		 */
 		if (done.quarantine || ret == -ETIMEDOUT) {
-			atomic_set(&state, QUARANTINE);
+			if (done.allow_drain && done.drainable && done.timeout &&
+			    ret == -ETIMEDOUT &&
+			    atomic_cmpxchg(&state, READY, DRAINING) == READY) {
+				*drain = true;
+				atomic_inc(&late_active);
+				atomic64_inc(&late_attempts);
+			} else {
+				atomic_cmpxchg(&state, READY, QUARANTINE);
+				atomic_cmpxchg(&state, TESTING, QUARANTINE);
+			}
 			atomic64_inc(&quarantines);
 			if (done.timeout)
 				atomic64_inc(&dma_timeouts);
-			if (sg && ret == -EBADMSG)
+			/* transform() accounts other hard errors once. */
+			if (sg && (!ret || ret == -EBADMSG || ret == -ENOMEM || ret == -EAGAIN))
 				atomic64_inc(&faults);
 		} else if (ret && ret != -EBADMSG && ret != -ENOMEM && ret != -EAGAIN) {
 			atomic_cmpxchg(&state, READY, FAILED);
@@ -193,10 +230,10 @@ static int run_sg(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 static int run_record(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 		      unsigned int aad, unsigned int len, bool decrypt)
 {
-	return run_sg(key, iv, buf, aad, len, decrypt, NULL, false);
+	return run_sg(key, iv, buf, aad, len, decrypt, NULL, false, NULL);
 }
 
-static int transform(struct aead_request *req, bool decrypt)
+static int transform(struct aead_request *req, bool decrypt, bool *drain)
 {
 	struct mtk_gcm_key *key = crypto_aead_ctx(crypto_aead_reqtfm(req));
 	unsigned int aad = req->assoclen, src = aad + req->cryptlen;
@@ -211,7 +248,7 @@ static int transform(struct aead_request *req, bool decrypt)
 
 	if (sg.ns < 0 || sg.nd < 0 || !key->size)
 		return -EINVAL;
-	ret = run_sg(key, req->iv, NULL, aad, len, decrypt, &sg, tls_rx(req));
+	ret = run_sg(key, req->iv, NULL, aad, len, decrypt, &sg, tls_rx(req), drain);
 	if (ret == -EBADMSG) {
 		atomic64_inc(&bad_tag);
 	} else if (ret && ret != -ENOMEM && ret != -EAGAIN) {
@@ -371,13 +408,107 @@ static int software_record(struct aead_request *req, bool decrypt,
 	return ret;
 }
 
+struct late_check {
+	struct work_struct work;
+	unsigned int len;
+	u8 plain[];
+};
+
+static int selftest(void);
+
+static void late_failure(int ret)
+{
+	atomic_cmpxchg(&state, DRAINING, QUARANTINE);
+	atomic_cmpxchg(&state, TESTING, QUARANTINE);
+	atomic64_inc(&late_failed);
+	atomic_dec(&late_active);
+	pr_err("EIP GCM: late RX recovery failed (%d), ring remains unavailable\n", ret);
+}
+
+static void drain_rx(struct work_struct *work)
+{
+	struct late_check *check = container_of(work, struct late_check, work);
+	ktime_t deadline = ktime_add_ms(ktime_get(), 200);
+	bool released = false;
+	int ret = -EAGAIN;
+
+	/* Never wait for the late packet with the shared XFRM lock held.
+	 * Keep the main ordered queue available to software callbacks.
+	 */
+	while (mtk_gcm_draining() && ktime_before(ktime_get(), deadline)) {
+		if (mutex_trylock(&mtk_eip_sa_lock)) {
+			ret = mtk_gcm_drain_late(check->plain, check->len);
+			mutex_unlock(&mtk_eip_sa_lock);
+			if (ret != -EAGAIN)
+				break;
+		}
+		usleep_range(1000, 2000);
+	}
+	kfree_sensitive(check);
+	if (ret == -EBADMSG)
+		atomic64_inc(&late_bad);
+	if (ret == -ETIMEDOUT)
+		atomic64_inc(&dma_timeouts);
+	if (!ret) {
+		released = true;
+		/* A concurrent FE reset always wins, including during KAT. */
+		if (atomic_cmpxchg(&state, DRAINING, TESTING) == DRAINING) {
+			ret = selftest();
+			if (!ret && atomic_cmpxchg(&state, TESTING, READY) == TESTING) {
+				atomic64_inc(&late_restored);
+				atomic_dec(&late_active);
+				pr_info("EIP GCM: late RX drained and ring retested\n");
+				goto out;
+			}
+		}
+	}
+	late_failure(ret ?: -EIO);
+out:
+	/* Release the timeout pin only after every DMA object is retired.
+	 * Module exit drains this private queue before tearing down PEC.
+	 */
+	if (released)
+		module_put(THIS_MODULE);
+}
+
+/* The caller can free the original request in the very next callback.
+ * Retain a private comparison buffer only after software authentication.
+ */
+static void queue_late_check(struct aead_request *req, int ret)
+{
+	unsigned int len = req->cryptlen - TAG_SIZE;
+	struct late_check *check;
+	int nd;
+
+	if (ret || !mtk_gcm_draining()) {
+		late_failure(ret ?: -EIO);
+		return;
+	}
+	check = kmalloc(struct_size(check, plain, len), GFP_KERNEL);
+	if (!check) {
+		late_failure(-ENOMEM);
+		return;
+	}
+	nd = sg_nents_for_len(req->dst, req->assoclen + len);
+	if (nd > 0 && sg_pcopy_to_buffer(req->dst, nd, check->plain, len,
+					 req->assoclen) == len) {
+		check->len = len;
+		INIT_WORK(&check->work, drain_rx);
+		if (queue_work(drain_queue, &check->work))
+			return;
+	}
+	kfree_sensitive(check);
+	late_failure(-EIO);
+}
+
 static int managed_record(struct aead_request *req, bool decrypt)
 {
 	bool wanted = READ_ONCE(prefer_hw);
+	bool drain = false;
 	int ret;
 
 	if (wanted && atomic_read(&state) == READY) {
-		ret = transform(req, decrypt);
+		ret = transform(req, decrypt, &drain);
 		if (!ret && tls_tx(req)) {
 			atomic64_inc(&tls_records);
 			atomic64_add(req->cryptlen, &tls_bytes);
@@ -393,7 +524,10 @@ static int managed_record(struct aead_request *req, bool decrypt)
 		if (!ret || ret == -EBADMSG || ret == -EINVAL)
 			return ret;
 	}
-	return software_record(req, decrypt, wanted, true);
+	ret = software_record(req, decrypt, wanted, true);
+	if (drain)
+		queue_late_check(req, ret);
+	return ret;
 }
 
 static void process(struct work_struct *work)
@@ -404,7 +538,7 @@ static void process(struct work_struct *work)
 	if (managed(r->req))
 		ret = managed_record(r->req, r->decrypt);
 	else
-		ret = atomic_read(&state) == READY ? transform(r->req, r->decrypt) : -EIO;
+		ret = atomic_read(&state) == READY ? transform(r->req, r->decrypt, NULL) : -EIO;
 
 	/* The callback may release or reuse the request. Touch only the
 	 * queue counter afterwards, and never advertise drain before it exits.
@@ -654,6 +788,11 @@ void mtk_gcm_start(void)
 		pr_warn("EIP GCM: workqueue allocation failed\n");
 		ret = -ENOMEM;
 	} else {
+		if (late_rx_drain) {
+			drain_queue = alloc_ordered_workqueue("eip-late-rx", 0);
+			if (!drain_queue)
+				pr_warn("EIP GCM: late RX recovery unavailable\n");
+		}
 		ret = selftest();
 	}
 	if (!ret && atomic_cmpxchg(&state, TESTING, READY) == TESTING) {
@@ -669,7 +808,7 @@ void mtk_gcm_start(void)
 	}
 	atomic64_inc(&faults);
 	if (ret == -ETIMEDOUT)
-		atomic_set(&state, QUARANTINE);
+		atomic_cmpxchg(&state, TESTING, QUARANTINE);
 	else {
 		atomic_cmpxchg(&state, TESTING, FAILED);
 		atomic_cmpxchg(&state, READY, FAILED);
@@ -700,11 +839,17 @@ setup_managed:
 
 void mtk_gcm_reset(void)
 {
+	int old;
+
 	if (!lookaside)
 		return;
-	atomic_cmpxchg(&state, OFF, RESET);
-	atomic_cmpxchg(&state, TESTING, RESET);
-	atomic_cmpxchg(&state, READY, RESET);
+	/* Retry on transitions in either direction, including READY to
+	 * DRAINING and DRAINING to TESTING. Never revive a reset device.
+	 */
+	old = atomic_read(&state);
+	while (old == OFF || old == DRAINING || old == TESTING || old == READY)
+		if (atomic_try_cmpxchg(&state, &old, RESET))
+			break;
 }
 
 void mtk_gcm_stop(void)
@@ -720,4 +865,6 @@ void mtk_gcm_stop(void)
 		crypto_unregister_aead(&alg);
 	if (queue)
 		destroy_workqueue(queue);
+	if (drain_queue)
+		destroy_workqueue(drain_queue);
 }
