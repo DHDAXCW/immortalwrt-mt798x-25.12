@@ -64,7 +64,8 @@ static bool gcm_auth_error(const u32 *token, unsigned int raw, unsigned int deta
  * -EAGAIN is reserved for a busy ring with zero descriptors accepted.
  */
 static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
-		   unsigned int expected, bool decrypt)
+		   unsigned int expected, bool decrypt,
+		   struct mtk_gcm_completion *done)
 {
 	IOToken_Input_Dscr_Ext_t ext = {
 		.HW_Services = invalidate ? IOTOKEN_CMD_INV_TR : IOTOKEN_CMD_PKT_LAC,
@@ -79,7 +80,8 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 	PEC_ResultDescriptor_t result = { .OutputToken_p = output };
 	PEC_Status_t status;
 	unsigned int count = 0, overflow;
-	ktime_t deadline, spin_until;
+	ktime_t deadline, spin_until, now;
+	bool final_poll = false;
 	static unsigned long sequence;
 	const char *op = invalidate ? "invalidate" : decrypt ? "decrypt" : "encrypt";
 
@@ -110,21 +112,37 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 			return -ETIMEDOUT;
 		return status == PEC_STATUS_OK || status == PEC_STATUS_BUSY ? -EAGAIN : -EIO;
 	}
-	deadline = ktime_add_ms(ktime_get(), 50);
-	spin_until = ktime_add_us(ktime_get(), 4);
-	do {
+	if (!invalidate)
+		done->submitted = true;
+	now = ktime_get();
+	deadline = ktime_add_ms(now, 50);
+	spin_until = ktime_add_us(now, 4);
+	/* A descheduled poller can wake after the deadline with a valid
+	 * completion already queued. Always check the ring before giving up.
+	 */
+	for (;;) {
 		count = 0;
 		status = PEC_Packet_Get(GCM_RING, &result, 1, &count);
 		if (count || (status != PEC_STATUS_BUSY && status != PEC_STATUS_OK))
 			break;
+		if (final_poll) {
+			done->timeout = true;
+			break;
+		}
+		now = ktime_get();
+		if (!ktime_before(now, deadline)) {
+			/* We may have been preempted after the empty Get. */
+			final_poll = true;
+			continue;
+		}
 		/* Short completions otherwise pay a timer tick twice per
 		 * record. Bound polling and yield immediately under pressure.
 		 */
-		if (!need_resched() && ktime_before(ktime_get(), spin_until))
+		if (!need_resched() && ktime_before(now, spin_until))
 			cpu_relax();
 		else
 			usleep_range(10, 30);
-	} while (ktime_before(ktime_get(), deadline));
+	}
 	if (status != PEC_STATUS_OK || count != 1 || result.User_p != cmd->User_p) {
 		pr_err("EIP GCM: %s completion status=%d count=%u cookie_ok=%d\n",
 		       op, status, count, result.User_p == cmd->User_p);
@@ -156,7 +174,7 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 
 int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 	       unsigned int aad, unsigned int len, bool decrypt,
-	       struct mtk_gcm_sg *sg)
+	       struct mtk_gcm_sg *sg, struct mtk_gcm_completion *done)
 {
 	SABuilder_Params_t params = {};
 	SABuilder_Params_Basic_t basic = {};
@@ -242,7 +260,7 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 	cmd.DstPkt_Handle = output.handle;
 	cmd.SrcPkt_ByteCount = src;
 	cmd.SA_Handle1 = sa.handle;
-	ret = execute(&cmd, header, false, dst, decrypt);
+	ret = execute(&cmd, header, false, dst, decrypt, done);
 	/* No descriptors accepted means the engine never saw the SA. Sending
 	 * INV_TR to that same full ring would spuriously quarantine it.
 	 */
@@ -251,10 +269,10 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 		rc = ret;
 	} else {
 		rc = 0;
-		if (ret != -EAGAIN) {
+		if (done->submitted) {
 			inv.SA_Handle1 = sa.handle;
 			stage = "invalidate";
-			rc = execute(&inv, 0, true, 0, false);
+			rc = execute(&inv, 0, true, 0, false, done);
 		}
 		if (!rc) {
 			stage = "sa-unregister";
@@ -270,7 +288,9 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 		pr_err("EIP GCM: ring %d quarantined at %s (%d), reboot required\n",
 		       GCM_RING, stage, rc);
 		kfree_sensitive(context);
-		return -ETIMEDOUT;
+		done->quarantine = true;
+		/* Never turn a rejected record into a retryable device error. */
+		return ret == -EBADMSG ? ret : -ETIMEDOUT;
 	}
 	/* Copy exactly once in each direction. No descriptor references
 	 * caller pages. A rejected tag never reaches the output SG.

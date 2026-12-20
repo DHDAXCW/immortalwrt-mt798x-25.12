@@ -23,6 +23,7 @@ static atomic64_t tls_records, tls_bytes, tls_cpu, tls_busy;
 static bool tls_rx_registered;
 static atomic64_t tls_rx_records, tls_rx_bytes, tls_rx_cpu, tls_rx_busy;
 static atomic64_t tls_rx_inline, tls_rx_bad;
+static atomic64_t dma_timeouts, quarantines, rx_queue_full;
 static bool prefer_hw;
 static atomic64_t tx_bytes, rx_bytes, software, recovered, sw_bad_tag, sw_errors;
 module_param(prefer_hw, bool, 0600);
@@ -88,6 +89,17 @@ static int show_tls_rx(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops rx_ops = { .get = show_tls_rx };
 module_param_cb(tls_rx_stats, &rx_ops, NULL, 0444);
 
+/* Preserve the field order and lengths of all existing status files. */
+static int show_queue(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%lld %lld %lld\n", atomic64_read(&dma_timeouts),
+			  atomic64_read(&quarantines), atomic64_read(&rx_queue_full));
+}
+
+static const struct kernel_param_ops queue_ops = { .get = show_queue };
+module_param_cb(gcm_queue_stats, &queue_ops, NULL, 0444);
+MODULE_PARM_DESC(gcm_queue_stats, "Completion timeouts, quarantines, TLS RX queue full");
+
 struct gcm_request {
 	struct work_struct work;
 	struct aead_request *req;
@@ -150,6 +162,7 @@ static int run_sg(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 		  unsigned int aad, unsigned int len, bool decrypt,
 		  struct mtk_gcm_sg *sg, bool nonblock)
 {
+	struct mtk_gcm_completion done = {};
 	int ret = -EIO;
 
 	/* Avoid queuing TCP readers behind XFRM, TX or another reader. */
@@ -158,12 +171,20 @@ static int run_sg(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 	if (!nonblock)
 		mutex_lock(&mtk_eip_sa_lock);
 	if (mtk_gcm_ready() || (!sg && atomic_read(&state) == TESTING)) {
-		ret = mtk_gcm_hw(key, iv, buf, aad, len, decrypt, sg);
-		/* Concurrent submitters must see quarantine before we unlock. */
-		if (ret == -ETIMEDOUT)
+		ret = mtk_gcm_hw(key, iv, buf, aad, len, decrypt, sg, &done);
+		/* Concurrent submitters must see quarantine before we unlock.
+		 * Preserve a tag rejection even when retiring the SA also fails.
+		 */
+		if (done.quarantine || ret == -ETIMEDOUT) {
 			atomic_set(&state, QUARANTINE);
-		else if (ret && ret != -EBADMSG && ret != -ENOMEM && ret != -EAGAIN)
+			atomic64_inc(&quarantines);
+			if (done.timeout)
+				atomic64_inc(&dma_timeouts);
+			if (sg && ret == -EBADMSG)
+				atomic64_inc(&faults);
+		} else if (ret && ret != -EBADMSG && ret != -ENOMEM && ret != -EAGAIN) {
 			atomic_cmpxchg(&state, READY, FAILED);
+		}
 	}
 	mutex_unlock(&mtk_eip_sa_lock);
 	return ret;
@@ -283,7 +304,7 @@ static bool managed(struct aead_request *req)
 
 /* Never publish unverified plaintext. Hardware only touches private DMA
  * buffers, so a ring failure leaves the original request intact for retry. */
-static int cpu_record(struct aead_request *req, bool decrypt)
+static int cpu_record(struct aead_request *req, bool decrypt, bool may_sleep)
 {
 	struct managed_ctx *ctx = crypto_aead_ctx(crypto_aead_reqtfm(req));
 	unsigned int aad = req->assoclen, src = aad + req->cryptlen;
@@ -293,14 +314,15 @@ static int cpu_record(struct aead_request *req, bool decrypt)
 	struct aead_request *child;
 	struct scatterlist sg;
 	u8 iv[12], *buf;
+	gfp_t gfp = may_sleep ? GFP_KERNEL : GFP_NOWAIT | __GFP_NOWARN;
 	int ret = -ENOMEM;
 
 	if (ns < 0 || nd < 0)
 		return -EINVAL;
-	child = aead_request_alloc(ctx->cpu, GFP_KERNEL);
+	child = aead_request_alloc(ctx->cpu, gfp);
 	if (!child)
 		return -ENOMEM;
-	buf = kmalloc(max(src, dst), GFP_KERNEL);
+	buf = kmalloc(max(src, dst), gfp);
 	if (!buf)
 		goto free;
 	ret = -EINVAL;
@@ -308,7 +330,8 @@ static int cpu_record(struct aead_request *req, bool decrypt)
 		goto free;
 	memcpy(iv, req->iv, sizeof(iv));
 	sg_init_one(&sg, buf, max(src, dst));
-	aead_request_set_callback(child, CRYPTO_TFM_REQ_MAY_SLEEP, NULL, NULL);
+	aead_request_set_callback(child, may_sleep ? CRYPTO_TFM_REQ_MAY_SLEEP : 0,
+				  NULL, NULL);
 	aead_request_set_ad(child, aad);
 	aead_request_set_crypt(child, &sg, &sg, req->cryptlen, iv);
 	ret = decrypt ? crypto_aead_decrypt(child) : crypto_aead_encrypt(child);
@@ -318,6 +341,33 @@ static int cpu_record(struct aead_request *req, bool decrypt)
 free:
 	kfree_sensitive(buf);
 	aead_request_free(child);
+	return ret;
+}
+
+static int software_record(struct aead_request *req, bool decrypt,
+			   bool wanted, bool may_sleep)
+{
+	int ret;
+
+	/* The async worker still owns a work_struct in the parent request.
+	 * Do not reuse its storage for a child until the callback.
+	 */
+	ret = cpu_record(req, decrypt, may_sleep);
+	if (!ret && tls_tx(req))
+		atomic64_inc(&tls_cpu);
+	if (!ret && tls_rx(req))
+		atomic64_inc(&tls_rx_cpu);
+	if (ret == -EBADMSG && tls_rx(req))
+		atomic64_inc(&tls_rx_bad);
+	if (ret == -EBADMSG)
+		atomic64_inc(&sw_bad_tag);
+	else if (ret)
+		atomic64_inc(&sw_errors);
+	else {
+		atomic64_inc(&software);
+		if (wanted)
+			atomic64_inc(&recovered);
+	}
 	return ret;
 }
 
@@ -343,25 +393,7 @@ static int managed_record(struct aead_request *req, bool decrypt)
 		if (!ret || ret == -EBADMSG || ret == -EINVAL)
 			return ret;
 	}
-	/* The async worker still owns a work_struct in the parent request.
-	 * Do not reuse its storage for a child until the callback. */
-	ret = cpu_record(req, decrypt);
-	if (!ret && tls_tx(req))
-		atomic64_inc(&tls_cpu);
-	if (!ret && tls_rx(req))
-		atomic64_inc(&tls_rx_cpu);
-	if (ret == -EBADMSG && tls_rx(req))
-		atomic64_inc(&tls_rx_bad);
-	if (ret == -EBADMSG)
-		atomic64_inc(&sw_bad_tag);
-	else if (ret)
-		atomic64_inc(&sw_errors);
-	else {
-		atomic64_inc(&software);
-		if (wanted)
-			atomic64_inc(&recovered);
-	}
-	return ret;
+	return software_record(req, decrypt, wanted, true);
 }
 
 static void process(struct work_struct *work)
@@ -374,8 +406,11 @@ static void process(struct work_struct *work)
 	else
 		ret = atomic_read(&state) == READY ? transform(r->req, r->decrypt) : -EIO;
 
-	atomic_dec(&pending);
+	/* The callback may release or reuse the request. Touch only the
+	 * queue counter afterwards, and never advertise drain before it exits.
+	 */
 	aead_request_complete(r->req, ret);
+	atomic_dec(&pending);
 }
 
 static int submit(struct aead_request *req, bool decrypt)
@@ -413,6 +448,17 @@ static int submit(struct aead_request *req, bool decrypt)
 		}
 	}
 	if (atomic_inc_return(&pending) > QUEUE_DEPTH) {
+		if (tls_rx(req)) {
+			int ret;
+
+			/* No sleeping here. Publish only authenticated plaintext,
+			 * including when the ordered workqueue is saturated.
+			 */
+			atomic64_inc(&rx_queue_full);
+			ret = software_record(req, true, READ_ONCE(prefer_hw), false);
+			atomic_dec(&pending);
+			return ret;
+		}
 		atomic_dec(&pending);
 		if (tls_tx(req)) {
 			atomic64_inc(&tls_busy);
