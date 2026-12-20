@@ -6,30 +6,27 @@ CPUINFO_PATH="/proc/cpuinfo"
 CPUFREQ_PATH="/sys/devices/system/cpu/cpufreq"
 THERMAL_PATH="/sys/class/thermal"
 
-# On MediaTek the clock is exported by cpufreq. Running a benchmark
-# here wastes a core during every overview refresh, even when the kernel
-# has already supplied a valid clock. Never substitute a maximum for it.
+# Report the driver's live clock only. The policy request, maximum
+# and a timed benchmark are not measurements of the current frequency.
 case "$DISTRIB_TARGET" in
 "mediatek"/*)
 	freq=
-	for path in "$CPUFREQ_PATH"/policy0/cpuinfo_cur_freq "$CPUFREQ_PATH"/policy0/scaling_cur_freq; do
-		[ -r "$path" ] && read -r khz < "$path" || continue
-		case "$khz" in ''|*[!0-9]*) continue ;; esac
-		[ "$khz" -gt 0 ] || continue
-		freq="$khz"
-		break
-	done
+	path="$CPUFREQ_PATH/policy0/cpuinfo_cur_freq"
+	if [ -r "$path" ] && read -r khz < "$path"; then
+		case "$khz" in ''|*[!0-9]*) ;; *) freq="$khz" ;; esac
+	fi
 	awk -F ':' -v freq="$freq" '
 		/^processor[[:space:]]*:/ { cores++ }
 		/^model name[[:space:]]*:/ && !model {
 			model = $2
 			gsub(/^[[:space:]]+|[[:space:]]+$/, "", model)
+			if (model == "?") model = ""
 		}
 		END {
-			if (!model || model == "?") exit 1
+			if (!model && ("uname -m" | getline model) <= 0) exit 1
 			printf "%s", model
 			if (cores) printf " x %d", cores
-			if (freq > 0) printf " (%.fMHz)", freq / 1000
+			if (freq >= 1000 && freq <= 10000000) printf " (%.fMHz)", freq / 1000
 		}' "$CPUINFO_PATH" 2>/dev/null || uname -m
 	exit $?
 	;;
