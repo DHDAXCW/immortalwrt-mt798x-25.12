@@ -6,6 +6,35 @@ CPUINFO_PATH="/proc/cpuinfo"
 CPUFREQ_PATH="/sys/devices/system/cpu/cpufreq"
 THERMAL_PATH="/sys/class/thermal"
 
+# On MediaTek the clock is exported by cpufreq. Running a benchmark
+# here wastes a core during every overview refresh, even when the kernel
+# has already supplied a valid clock. Never substitute a maximum for it.
+case "$DISTRIB_TARGET" in
+"mediatek"/*)
+	freq=
+	for path in "$CPUFREQ_PATH"/policy0/cpuinfo_cur_freq "$CPUFREQ_PATH"/policy0/scaling_cur_freq; do
+		[ -r "$path" ] && read -r khz < "$path" || continue
+		case "$khz" in ''|*[!0-9]*) continue ;; esac
+		[ "$khz" -gt 0 ] || continue
+		freq="$khz"
+		break
+	done
+	awk -F ':' -v freq="$freq" '
+		/^processor[[:space:]]*:/ { cores++ }
+		/^model name[[:space:]]*:/ && !model {
+			model = $2
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "", model)
+		}
+		END {
+			if (!model || model == "?") exit 1
+			printf "%s", model
+			if (cores) printf " x %d", cores
+			if (freq > 0) printf " (%.fMHz)", freq / 1000
+		}' "$CPUINFO_PATH" 2>/dev/null || uname -m
+	exit $?
+	;;
+esac
+
 cpu_arch="$(awk -F ': ' '/model name/ {print $2}' "$CPUINFO_PATH" | head -n1)"
 [ -n "${cpu_arch}" ] || cpu_arch="?"
 
@@ -34,7 +63,7 @@ esac
 case "$DISTRIB_TARGET" in
 "bcm27xx"/*)
 	cpu_temp="$(vcgencmd measure_temp | awk -F '=' '{print $2}' | awk -F "'" '{print $1}')°C" ;;
-"ipq40xx"/*|"ipq806x"/*|"mediatek"/*|"qualcommax"/*)
+"ipq40xx"/*|"ipq806x"/*|"qualcommax"/*)
 	cpu_freq="$(mhz | awk -F 'cpu_MHz=' '{printf("%.fMHz",$2)}')" ;;
 "x86"/*)
 	if [ -n "$(uci -q get "wechatpush.config.server_host")" ]; then
