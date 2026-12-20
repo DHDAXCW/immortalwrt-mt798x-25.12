@@ -603,16 +603,10 @@ local function reopen(dev, names, budget)
     return true
 end
 
-function mtwifi_down(devname, cfg)
-    nixio.syslog("info", "mtwifi-cfg: stop "..devname)
-    local dev = l1dat.devname_ridx[devname]
-    local reset_vifs = {}
-
-    if not dev then return reset_vifs, false end
-
+local function active_vifs(dev)
     local active = {}
     local entries = fs.dir("/sys/class/net")
-    if not entries then return {}, false end
+    if not entries then return nil end
     for vif in entries do
         if vif_in_dev(vif, dev) then
             local status = vif_status(vif)
@@ -620,10 +614,19 @@ function mtwifi_down(devname, cfg)
                 active[#active + 1] = vif
             elseif not status and utils.exists("/sys/class/net/" .. vif) then
                 nixio.syslog("err", "mtwifi-cfg: cannot read interface flags for " .. vif)
-                return {}, false
+                return nil
             end
         end
     end
+    return active
+end
+
+function mtwifi_down(devname, cfg)
+    nixio.syslog("info", "mtwifi-cfg: stop "..devname)
+    local dev = l1dat.devname_ridx[devname]
+    local reset_vifs = {}
+    local active = dev and active_vifs(dev)
+    if not active then return {}, false end
     -- Finish collecting the radio state before stopping its authenticator.
     if not stop_dot1x(dev) then return {}, false end
     os.remove(resume_path(dev))
@@ -735,8 +738,8 @@ local function enabled_radios()
     return enabled
 end
 
-local function same_slots(dev, radio, names)
-    if radio.changed or radio.ap + radio.sta ~= #names then return false end
+local function same_slots(dev, radio, names, configured)
+    if (radio.changed and not configured) or radio.ap + radio.sta ~= #names then return false end
     local expected = {}
     for i = 0, radio.ap - 1 do expected[dev.ext_ifname .. i] = true end
     for i = 0, radio.sta - 1 do expected[dev.apcli_ifname .. i] = true end
@@ -1536,12 +1539,35 @@ function mtwifi_cfg_setup(argv)
             return false
         end
     end
+    local is_dbdc = string.find(profile, "dbdc") ~= nil
+    local shared = reinstall_wifidrv or (is_dbdc and next(cfg_diff) ~= nil)
+    local siblings, enabled, primary, require_primary
+    if shared then
+        siblings = ordered_radios(dev)
+        if not siblings then return false end
+        enabled = enabled_radios()
+        primary = siblings[1]
+        local radio = enabled[primary]
+        require_primary = primary ~= devname and radio and radio.ap + radio.sta > 0
+        if require_primary then
+            local first = l1dat.devname_ridx[primary]
+            local live = active_vifs(first)
+            if not live then return false, 75 end
+            -- Do this before DAT publication, ifdown and module removal. A
+            -- registered netdev is not a configured AP/STA. Give up fd 9
+            -- and the handler queue so netifd can actually run the primary.
+            if not same_slots(first, radio, live, cfg.mtwifi_primary == primary) then
+                nixio.syslog("notice", "mtwifi-cfg: " .. devname .. " needs setup of " .. primary)
+                return false, 77
+            end
+        end
+    end
     if not stage_profile(changes, profile, dats) then return false end
     changes[profile].removed = removed_pp
     if not commit_profiles(changes) then return false end
-    local is_dbdc = string.find(profile, "dbdc") ~= nil
     local restart, later, reopened
     local function recover(start_attempted)
+        local incomplete = false
         -- A failed sibling teardown can precede the target in reverse
         -- order. Never close an untouched primary during rollback.
         if later then
@@ -1550,30 +1576,35 @@ function mtwifi_cfg_setup(argv)
                 local _, stopped = mtwifi_down(later[i])
                 if not stopped then
                     nixio.syslog("err", "mtwifi-cfg: could not unwind " .. later[i])
-                    start_attempted = false
+                    start_attempted, incomplete = false, true
                     break
                 end
             end
         end
         if start_attempted then
             local _, stopped = mtwifi_down(devname)
-            if not stopped then nixio.syslog("err", "mtwifi-cfg: wireless cleanup failed") end
+            if not stopped then
+                incomplete = true
+                nixio.syslog("err", "mtwifi-cfg: wireless cleanup failed")
+            end
         end
         if not restore_profile() then nixio.syslog("err", "mtwifi-cfg: profile recovery failed") end
-        if restart then restart() end
-        return false
+        -- Never dispatch a down/up for a sibling still in use, or allow
+        -- netifd to stop its parent as ordinary failed-setup cleanup.
+        if restart then restart(incomplete) end
+        return false, incomplete and 78 or nil
     end
 
-    if reinstall_wifidrv or (is_dbdc and next(cfg_diff) ~= nil) then
+    if shared then
         -- Only unloading mt_wifi affects every card. A legacy DBDC update
         -- is local to the physical card, even on a board with identical chips.
-        local siblings = ordered_radios(dev)
-        if not siblings then return recover(false) end
         local radios = reinstall_wifidrv and ordered_radios() or siblings
         local affected, restore = {}, {}
         reopened, later = {}, {}
-        local enabled = enabled_radios()
-        restart = function()
+        restart = function(incomplete)
+            if incomplete then
+                for _, name in ipairs(siblings) do affected[name] = nil end
+            end
             restart_other_radios(radios, devname, affected, enabled, reopened)
         end
         local touched = false
@@ -1581,14 +1612,22 @@ function mtwifi_cfg_setup(argv)
             local name = radios[i]
             if name == devname then touched = true end
             local vifs, stopped, active = mtwifi_down(name, cfg)
-            if active then affected[name] = true end
+            -- A deferred sibling is owned by netifd. Its handler resumes
+            -- only after our successful UP notification and process exit.
+            if active and not (primary == devname and cfg.mtwifi_waiters and cfg.mtwifi_waiters[name]) then
+                affected[name] = true
+            end
             if not stopped then
                 recover(false)
                 -- netifd normally tears down the target after a failed
                 -- setup. Tell it when this target was never touched.
-                return false, not touched
+                return false, not touched and 75 or nil
             end
             restore[name] = vifs
+        end
+        if require_primary and not same_slots(l1dat.devname_ridx[primary], enabled[primary],
+            restore[primary], cfg.mtwifi_primary == primary) then
+            return recover(false)
         end
 
         if reinstall_wifidrv and not mtwifi_reinstall(restore_profile, module_order) then
@@ -1605,14 +1644,11 @@ function mtwifi_cfg_setup(argv)
                     if not mtwifi_up(cfg, budget) then return false end
                 elseif affected[name] and enabled[name] then
                     local peer = l1dat.devname_ridx[name]
-                    if same_slots(peer, enabled[name], restore[name]) then
+                    if same_slots(peer, enabled[name], restore[name],
+                        name == primary and cfg.mtwifi_primary == name) then
                         if attempted then later[#later + 1] = name end
                         if not reopen(peer, restore[name], budget) then return false end
                         reopened[name] = true
-                    elseif not attempted and enabled[name].ap + enabled[name].sta > 0 then
-                        -- A changed primary belongs to netifd. Still wait for
-                        -- driver registration before starting its secondary.
-                        if not wait_for(budget, peer.main_ifname, "registered", registered) then return false end
                     end
                 end
             end
@@ -1636,18 +1672,30 @@ function mtwifi_cfg_setup(argv)
     end
     mtwifi_cfg_iwpriv_hook(cfg)
     if whnat and not whnat_apply(whnat, whnat_enabled) then
-        recover(true)
+        local _, reason = recover(true)
         local before = load_profile(whnat.path)
         if before and (before.WHNAT == "0" or before.WHNAT == "1") then whnat_apply(whnat, before.WHNAT) end
-        return false
+        return false, reason
     end
     if restart then restart() end
     return true
 end
 
-function mtwifi_cfg_down(devname)
+function mtwifi_cfg_down(devname, unwind)
     if not l1dat then return false end
     if devname then
+        if unwind then
+            local dev = rawget(l1dat.devname_ridx, devname)
+            local siblings = dev and ordered_radios(dev)
+            if not siblings then return false end
+            -- An explicit retry is not permission to stop a live parent.
+            -- The normal reverse-order down handlers own these siblings.
+            for i = #siblings, 1, -1 do
+                if siblings[i] == devname then break end
+                local active = active_vifs(l1dat.devname_ridx[siblings[i]])
+                if not active or #active > 0 then return false end
+            end
+        end
         local _, stopped = mtwifi_down(devname)
         return stopped
     end
@@ -1664,6 +1712,9 @@ local action = {
     ["whnat"] = function(mode)
         if not mtwifi_cfg_whnat(mode == "force") then os.exit(1) end
     end,
+    ["unwind"] = function(devname)
+        if not devname or not mtwifi_cfg_down(devname, true) then os.exit(1) end
+    end,
     ["down"] = function(devname)
         if not mtwifi_cfg_down(devname) then os.exit(1) end
     end,
@@ -1671,8 +1722,8 @@ local action = {
     ["setup"] = function()
         local argv = io.read()
         if not argv then os.exit(1) end
-        local ok, untouched = mtwifi_cfg_setup(argv)
-        if not ok then os.exit(untouched and 75 or 1) end
+        local ok, reason = mtwifi_cfg_setup(argv)
+        if not ok then os.exit(reason or 1) end
     end
 }
 

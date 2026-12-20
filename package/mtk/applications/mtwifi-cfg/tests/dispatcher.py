@@ -104,9 +104,77 @@ step("setup zzz", 256);
 run(["teardown zzz","setup zzz"]);
 print("ok - ordinary error still invokes cleanup and retry\\n");
 
-// Removed devices must retain their physical order until cleanup finishes.
+// No sleeping for a sibling with changed AP/STA slots. The owner was
+// already UP before reconf. Require a *new* UP and a clean exit.
 call("up");
 run(["setup bb","setup aa","setup other"]);
+function payload() { return json(global.job.argv[4]); }
+call("reconf","bb");
+call("reconf","other");
+step("setup bb",77 << 8);
+assert(r.devices.bb.state=="up" && r.devices.bb.status().pending);
+step("setup other");
+assert(global.job.argv[3]=="zzz" && payload().mtwifi_waiters.bb);
+assert(r.devices.bb.status().pending && r.devices.bb.wait_primary=="zzz");
+step("setup zzz");
+assert(payload().mtwifi_primary=="zzz");
+run(["setup bb"]);
+assert(!r.devices.bb.status().pending && !r.devices.bb.retry_setup_failed);
+print("ok - live sibling yields to a fresh primary completion and another card runs\\n");
+
+call("reconf","bb");
+step("setup bb",77 << 8);
+dev.notify({args:{command:4,data:{retry:0}}});
+step("setup zzz",256);
+run(["teardown zzz"]);
+assert(r.devices.bb.status().pending && dev.state=="down");
+call("up","zzz");
+step("setup zzz");
+assert(payload().mtwifi_primary=="zzz");
+step("setup bb",77 << 8);
+assert(!global.job && r.devices.bb.retry_setup_failed && !r.devices.bb.status().pending);
+assert(r.devices.bb.state=="up");
+print("ok - failed owner never releases a waiter and a mismatch cannot loop\\n");
+
+call("reconf","bb");
+step("setup bb",77 << 8);
+call("down","bb");
+run(["setup zzz","teardown bb"]);
+assert(!r.devices.bb.status().pending && !r.devices.bb.autostart);
+call("up","bb");
+run(["setup bb"]);
+print("ok - cancellation during a primary handoff never restarts a stopped peer\\n");
+
+call("reconf","zzz");
+step("setup zzz",78 << 8);
+assert(!global.job && dev.state=="teardown" && dev.teardown_failed);
+assert(dev.retry_setup_failed && !dev.status().up && !dev.status().pending);
+call("up","zzz");
+assert(payload().mtwifi_unwind);
+step("teardown zzz",256);
+assert(!global.job && dev.teardown_failed);
+call("down");
+step("teardown other");
+step("teardown aa");
+step("teardown bb");
+assert(payload().mtwifi_unwind);
+step("teardown zzz");
+assert(!global.job && !dev.unwind_failed && dev.state=="down");
+print("ok - incomplete unwind skips generic teardown and remains guarded on retry\\n");
+
+call("up");
+run(["setup zzz","setup bb","setup aa","setup other"]);
+call("reconf","zzz");
+call("down","zzz");
+step("setup zzz",78 << 8);
+assert(!global.job && dev.teardown_failed && !dev.autostart);
+call("down");
+run(["teardown other","teardown aa","teardown bb","teardown zzz"]);
+print("ok - cancellation cannot override failed rollback protection\\n");
+
+// Removed devices must retain their physical order until cleanup finishes.
+call("up");
+run(["setup zzz","setup bb","setup aa","setup other"]);
 w.config_init({get_all:()=>({})});
 step("teardown other");
 step("teardown aa", 256);

@@ -134,8 +134,11 @@ package.loaded.uci = { cursor = function()
             if type == "wifi-iface" then
                 for _, name in ipairs(faults.radios or {"MT7990_1_1", "MT7990_1_2", "MT7990_2"}) do
                     if name ~= faults.removed then
-                        cb({device = faults.aliases and faults.aliases[name] or name, mode = "ap",
+                        local radio = faults.aliases and faults.aliases[name] or name
+                        cb({device = radio, mode = faults.station == name and "sta" or "ap",
                             disabled = name == faults.off_ap and "1" or "0"})
+                        if faults.extra == name then cb({device = radio, mode = "ap"}) end
+                        if faults.inactive == name then cb({device = radio, mode = "ap", disabled = "1"}) end
                     end
                 end
                 return
@@ -168,13 +171,19 @@ os.execute = function(cmd)
     elseif cmd:match("^ifconfig ") then
         local name, action = cmd:match("^ifconfig (%w+) (%w+)$")
         record(name .. "/" .. action)
-        if not devices[name] or faults.ifconfig == name .. "/" .. action then return 1 end
+        if not devices[name] or faults.ifconfig == name .. "/" .. action or
+            (faults.unwind == name and action == "down" and math.abs(devices[name]) >= 20) then
+            return 1
+        end
         devices[name] = math.abs(devices[name]) * (action == "up" and 1 or -1)
         if name == "rai0" and action == "up" then
             devices.rai1 = -24
             if not faults.mbss then devices.rai2 = -25 end
         end
-        if name == "ra0" and action == "up" then elapsed = elapsed + (faults.cost or 0) end
+        if name == "ra0" and action == "up" then
+            elapsed = elapsed + (faults.cost or 0)
+            if faults.primary_mbss then devices.ra1 = -24 end
+        end
     elseif cmd == "rmmod mt_wifi" then
         record("unload")
         devices = {}
@@ -211,6 +220,8 @@ local function setup(count, radius)
         end
         cfg.interfaces[tostring(i)] = {mtwifi_ifname = "rai" .. i, config = ap}
     end
+    cfg.mtwifi_primary = faults.primary_ready
+    cfg.mtwifi_waiters = faults.waiters
     return mtwifi_cfg_setup(cfg)
 end
 
@@ -351,8 +362,8 @@ local function reload_primary()
         cfg.interfaces[tostring(i)] = {mtwifi_ifname = "ra" .. i,
             config = {mode = "ap", ssid = "test" .. i, encryption = "none", mlo = false}}
     end
-    local ok, untouched = mtwifi_cfg_setup(cfg)
-    assert(not ok and untouched and disk[path] == original)
+    local ok, reason = mtwifi_cfg_setup(cfg)
+    assert(not ok and reason == 75 and disk[path] == original)
     assert(devices.ra0 > 0)
 end
 
@@ -488,6 +499,88 @@ test("late failure unwinds reopened secondary before target", function()
     assert(devices.ra0 > 0 and devices.rai0 < 0 and devices.rax0 < 0)
     assert(table.concat(calls, " "):find("rax0/down rai2/down rai1/down rai0/down", 1, true))
     assert(not disk["/var/run/mtwifi-reopened-rax0"])
+end)
+
+test("registered but inactive primary cannot release a secondary", function()
+    devices.ra0 = -11
+    disk[target] = disk[target]:gsub("BssidNum=4", "BssidNum=2")
+    local original = disk[target]
+    local ok, reason = setup(3)
+    assert(not ok and reason == 77 and disk[target] == original)
+    assert(requests == 0 and ticks == 0 and devices.ra0 < 0 and devices.rai0 > 0)
+    expect("")
+end)
+
+for _, change in ipairs({"station", "extra", "inactive"}) do
+    test("changed primary defers before DAT publication or teardown: " .. change, function()
+        local primary = "MT7990_1_1"
+        faults[change] = primary
+        disk[target] = disk[target]:gsub("BssidNum=4", "BssidNum=2")
+        local original = disk[target]
+        local ok, reason = setup(3)
+        assert(not ok and reason == 77 and disk[target] == original)
+        assert(requests == 0 and ticks == 0 and devices.ra0 > 0 and devices.rai0 > 0)
+        expect("")
+        faults.primary_ready = primary
+        ok, reason = setup(3)
+        if change == "inactive" then
+            assert(ok and devices.ra0 > 0 and devices.rai0 > 0)
+        else
+            assert(not ok and reason == 77 and disk[target] == original)
+            expect("")
+        end
+    end)
+end
+
+test("netifd owns the changed primary and no waiter starts in its reload", function()
+    faults.target = "MT7990_1_1"
+    faults.waiters = { MT7990_1_2 = true, MT7990_2 = true }
+    local path = config .. "mt7990.b0.dat"
+    disk[path] = disk[path]:gsub("BssidNum=%d+", "BssidNum=1")
+    local cfg = {device = faults.target, mtwifi_waiters = faults.waiters,
+        config = {band = "2g", htmode = "EHT20", country = "CN", channel = 6}, interfaces = {}}
+    for i = 0,1 do
+        cfg.interfaces[tostring(i)] = {mtwifi_ifname = "ra" .. i, config = {mode = "ap",
+            ssid = "test" .. i, encryption = "none", mlo = false}}
+    end
+    faults.primary_mbss = true
+    assert(mtwifi_cfg_setup(cfg))
+    expect(before .. "ra0/up ra1/up ra0=1")
+    assert(requests == 0 and devices.ra0 > 0 and devices.rai0 < 0 and devices.rax0 < 0)
+end)
+
+test("late WHNAT error and failed secondary unwind block target cleanup", function()
+    faults.setter, faults.unwind = "rai0", "rax0"
+    disk[target] = disk[target]:gsub("BssidNum=4", "BssidNum=2")
+    local original = disk[target]
+    local ok, reason = setup(3)
+    assert(not ok and reason == 78 and disk[target] == original)
+    assert(logged("could not unwind MT7990_2") and requests == 0)
+    assert(devices.ra0 > 0 and devices.rai0 > 0 and devices.rax0 > 0)
+    assert(not table.concat(calls, " "):match("probe .*rai0/down"))
+    assert(not mtwifi_cfg_down("MT7990_1_2", true) and devices.rai0 > 0)
+    faults.unwind = nil
+    assert(mtwifi_cfg_down("MT7990_2"))
+    assert(mtwifi_cfg_down("MT7990_1_2", true) and devices.rai0 < 0)
+end)
+
+test("a failed unwind on the main radio returns a distinct error", function()
+    faults.setter, faults.unwind, faults.primary_mbss = "ra0", "rai0", true
+    local path = config .. "mt7990.b0.dat"
+    disk[path] = disk[path]:gsub("BssidNum=%d+", "BssidNum=1")
+    local original = disk[path]
+    local cfg = {device = "MT7990_1_1", config = {band = "2g", htmode = "EHT20",
+        country = "CN", channel = 6}, interfaces = {}}
+    for i = 0,1 do
+        cfg.interfaces[tostring(i)] = {mtwifi_ifname = "ra" .. i, config = {mode = "ap",
+            ssid = "test" .. i, encryption = "none", mlo = false}}
+    end
+    local ok, reason = mtwifi_cfg_setup(cfg)
+    assert(not ok and reason == 78 and disk[path] == original)
+    assert(logged("could not unwind MT7990_1_2") and requests == 0)
+    assert(devices.rax0 < 0 and devices.rai0 > 0 and devices.ra0 > 0)
+    assert(not table.concat(calls, " "):match("probe .*ra0/down"))
+    assert(not mtwifi_cfg_down(cfg.device, true) and devices.ra0 > 0)
 end)
 
 test("reconf handoff is one-shot and tied to the live ifindex", function()

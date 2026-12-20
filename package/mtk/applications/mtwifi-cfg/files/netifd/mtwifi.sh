@@ -132,9 +132,11 @@ mtwifi_setup_locked() {
 	for_each_interface sta mtwifi_vif_sta_set_data
 
 	json_dump | /sbin/mtwifi_cfg setup || result=$?
-	# An earlier band failed before this radio was touched. Do not turn
-	# netifd's normal cleanup into a second teardown of the live primary.
-	[ "$result" = 75 ] && return 75
+	# Keep these results distinct all the way to wdev_setup_cb().
+	# 75 untouched, 77 needs primary setup, 78 unsafe to unwind.
+	case "$result" in
+		75|77|78) return "$result" ;;
+	esac
 	if [ "$result" != 0 ]; then
 		wireless_setup_failed "MTWIFI_CFG_SETUP_FAILED"
 		return 1
@@ -149,7 +151,8 @@ mtwifi_setup_locked() {
 	for_each_interface "ap sta" mtwifi_vif_config
 
 	if [ "$MTWIFI_NOTIFY_FAILED" = 1 ] || ! mtwifi_notify _wireless_set_up; then
-		/sbin/mtwifi_cfg down "$dev"
+		# A successful Lua setup may already have reopened a later slot.
+		/sbin/mtwifi_cfg unwind "$dev" || return 78
 		wireless_setup_failed "MTWIFI_NETIFD_NOTIFY_FAILED"
 		return 1
 	fi
@@ -165,8 +168,10 @@ mtwifi_teardown_locked() {
 
 	logger -t "netifd-mtwifi" "down: $dev"
 
-	local result=0
-	/sbin/mtwifi_cfg down "$dev" || result=1
+	local result=0 unwind op=down
+	json_get_var unwind mtwifi_unwind
+	[ "$unwind" = 1 ] && op=unwind
+	/sbin/mtwifi_cfg "$op" "$dev" || result=1
 	# A disabled primary radio can still change the chip's WHNAT setting.
 	/sbin/mtwifi_cfg whnat || logger -t netifd-mtwifi "WHNAT update failed"
 
