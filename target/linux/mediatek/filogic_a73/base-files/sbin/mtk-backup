@@ -20,18 +20,27 @@ case "$op" in
 	*) exit 1 ;;
 esac
 
-# On a live NVMe slot /overlay may be absent or refer to a different
-# tree. Never acknowledge a one-sided restore or retire its selection.
+# Preview only reads the uploaded archive. Check the actual destination
+# under the import lock, and again before acknowledging the write.
 restore_ready() (
 	. /lib/upgrade/mtk_restore.sh
-	r4_config_ready restore
+	[ ! -s /tmp/nvme-device ] && [ ! -e /tmp/nvme-trial ] ||
+		die "当前使用 NVMe 根，请从内置系统恢复，避免回退后丢失配置。"
+	if [ ! -b /dev/fitrw ]; then
+		r4_config_ready restore || die "内置配置卷未完成启动，不能写入。"
+		exit 0
+	fi
+	# A settled internal FIT volume is sufficient for a manual import.
+	# Never acknowledge a trial, change boot state or consume a journal here.
+	[ -f /tmp/mtk-preinit-ok ] && [ ! -e /tmp/mtk-restore-failed ] ||
+		die "本次启动未完成配置初始化，不能写入。"
+	r4_persistent || die "当前根目录未使用可写的内置配置分区。"
+	[ "$(readlink /overlay/.fs_state)" = 2 ] ||
+		die "内置配置分区尚未完成首次初始化。"
+	[ ! -e /tmp/mtk-restored ] && r4_upgrade_idle ||
+		die "上次升级的恢复状态未确认，已保留原始数据。"
 )
 
-case "$op" in
-	preview|apply|restore)
-		[ ! -s /tmp/nvme-device ] || die "请先从内置系统启动再恢复，避免 NVMe 根与内置回退配置不一致。"
-		restore_ready || die "持久存储未就绪，未执行恢复。请等待启动完成或检查配置分区挂载状态。" ;;
-esac
 work=$(mktemp -d /tmp/mtk-backup.XXXXXX) || die "临时目录不可用"
 lock=/tmp/.mtk-restore
 locked=0
@@ -114,30 +123,25 @@ while IFS= read -r name; do
 	[ -f "data/$name" ] || [ -L "data/$name" ] || die "归档清单与文件不符"
 	case "$name" in
 		etc/inittab|etc/config/fstab)
-			[ ! -L "data/$name" ] || die "启动配置不能是链接"
-			if ! cmp -s "data/$name" "/$name"; then
-				echo "保留当前 /$name，避免改变启动或挂载设置。" >&2
-			fi
-			continue ;;
+			[ ! -L "data/$name" ] || die "启动配置不能是链接" ;;
 	esac
 	printf '%s\n' "$name" >> files || exit 1
 done < list
 
 [ "$op" != verify ] || exit 0
 if [ "$op" = upgrade ]; then
-	# Keep the current boot configuration through a manual sysupgrade -f.
-	for name in etc/inittab etc/config/fstab; do
-		[ -f "/$name" ] || continue
-		cp -a "/$name" "data/$name" && echo "$name" >> files || exit 1
-	done
 	tar -C data -cf - --verbatim-files-from -T files | gzip -c || die "无法重新生成升级配置"
 	exit 0
 fi
 
-if [ "$op" != preview ]; then
-	mkdir "$lock" || die "另一次恢复未结束"
-	locked=1
+if [ "$op" = preview ]; then
+	cat files
+	exit $?
 fi
+
+mkdir "$lock" || die "另一次恢复未结束"
+locked=1
+restore_ready || exit 1
 nvme_check_running || die "当前外置根校验失败，请从内置系统启动"
 refresh=0
 state=$(nvme_state_path /overlay) || die "NVMe 根状态未确认，已停止恢复"
@@ -166,15 +170,11 @@ while IFS= read -r name; do
 		die "目标文件冲突 /$name"
 	fi
 done < files
-if [ "$op" = preview ]; then
-	cat files
-	exit $?
-fi
 
 tar -C / -cf undo --verbatim-files-from -T old &&
 	tar -C data -cf ready --verbatim-files-from -T files ||
 	die "无法暂存原始配置或恢复数据"
-restore_ready || die "持久存储未就绪，未执行恢复。"
+restore_ready || exit 1
 writing=1
 tar -C / -xpf ready --unlink-first && tar -C / -df ready && nvme_check_running && sync && restore_ready ||
 	die "写入或回读校验失败"
