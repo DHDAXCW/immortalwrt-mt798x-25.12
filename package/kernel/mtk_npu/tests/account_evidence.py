@@ -93,12 +93,24 @@ def run(work):
         return {'challenge':challenge}
 
     profile=dict(release_sha256=next(iter(v.RELEASES)),autoload_sha256=v.AUTOLOAD,boot_tag='1'*64)
-    with patch.object(v,'boot_profile',return_value=profile), \
+    grant = (b'fixture', None)
+    with patch.object(v,'boot_gate',return_value=lambda: grant), \
+         patch.object(v,'boot_profile',return_value=profile), \
          patch.object(v,'GUARDS',()), patch.object(v,'check_veto'), \
          patch.object(v,'board',return_value=('state',v.FILES)), \
          patch.object(v,'measure',side_effect=measure), patch.object(v,'read_node',side_effect=read), \
          patch.object(v,'open',create=True,side_effect=device), patch.object(v.time,'monotonic_ns',lib.model_ns), \
          patch.object(v.fcntl,'ioctl',side_effect=ioctl) as calls:
+        for i in range(7):
+            probe = reset()
+            tokens = iter([grant]*i+[(None, 'root_unconfirmed')])
+            with patch.object(v, 'boot_gate', return_value=lambda: next(tokens)):
+                rejected(v.capture, probe)
+            assert calls.call_count == int(i >= 4), i
+            assert ('load_before' in probe) == (i >= 2), i
+            assert ('load_after' in probe) == (i >= 6), i
+            calls.reset_mock()
+        print('PASS grant absent or lost at all seven capture boundaries')
         sample=reset()
         v.capture(sample)
         assert v.validate_boot(sample)=='r2-gbf39ef5'

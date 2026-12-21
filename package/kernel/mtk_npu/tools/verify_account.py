@@ -7,6 +7,7 @@ import stat
 import fcntl
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -302,9 +303,35 @@ def measure():
     return parse(result.stdout)
 
 
+def boot_gate():
+    # Use only the installed read-only Traffic policy. There is no
+    # automatic grant, including for the first boot of a clean board.
+    path = '/usr/share/traffic/cx0_boot.py'
+    for name in ('/usr/share/traffic', path):
+        info = os.lstat(name)
+        kind = stat.S_ISREG if name == path else stat.S_ISDIR
+        check(kind(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+              'unsafe boot policy')
+    spec = importlib.util.spec_from_file_location('cx0_boot', path)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except (ImportError, SyntaxError) as error:
+        raise ValueError('unavailable boot policy') from error
+    return module.admission
+
+
 def capture(e):
     buf,expected=vector(e['challenge'])
     e['boot_before']=boot_profile(e['challenge'])
+    admission = boot_gate()
+    grant, reason = admission()
+    check(grant is not None and reason is None, 'missing independent boot approval')
+
+    def confirmed():
+        stable()
+        check(admission() == (grant, None), 'root or approval changed')
+
     path,e['files']=board()
     e.update(schema=1,kind='isolated-r4',ioctl=COMMAND,
              request_sha256=hashlib.sha256(buf[:1732]).hexdigest())
@@ -315,12 +342,14 @@ def capture(e):
         state(e['before'])
         e['begin_ns']=time.monotonic_ns()
         e['start']=health()
+        confirmed()
         e['load_before']=measure()
         e['ready']=health()
         e['idle']=read_node(BASE+'mirror-load',256).decode()
         check_prefix(e)
-        stable()
+        confirmed()
         with open(BASE+'mirror','rb',buffering=0) as fd:
+            confirmed()
             e['issue_ns']=time.monotonic_ns()
             check(e['begin_ns']//10**6<=mailbox(e['start'])<=mailbox(e['ready'])<=e['issue_ns']//10**6
                   and 0<=e['issue_ns']-e['begin_ns']<500_000_000, 'expired before dispatch')
@@ -337,20 +366,21 @@ def capture(e):
                     pass
                 raise
             e['return_ns']=time.monotonic_ns()
-        stable()
+        confirmed()
         e['returned']=health()
         e['result_hex']=buf[1732:].hex()
         check(buf[1732:]==expected and e['rc']==0,'wrong result')
         check(e['return_ns']-e['begin_ns']<500_000_000,'late response')
         phase(e['ready'],e['returned'],True)
         e['measured']=read_node(BASE+'mirror-load',256).decode()
+        confirmed()
         e['load_after']=measure()
         e['end']=health()
         e['after']=parse(read_node(path))
         e['finish_ns']=time.monotonic_ns()
         e['boot_after']=boot_profile(e['challenge'])
         check(board()==(path,e['files']),'board changed during capture')
-        stable()
+        confirmed()
         verify(e,e['challenge'])
 
 
