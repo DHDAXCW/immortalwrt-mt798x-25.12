@@ -6,6 +6,7 @@
 
 const getRate = rpc.declare({ object:'luci.eip197.rates', method:'read', reject:true, nobatch:true });
 const getStatus = rpc.declare({ object:'luci.eip197', method:'status', params:['history'], reject:true, nobatch:true });
+const inspectCore = rpc.declare({ object:'luci.eip197', method:'core', reject:true, nobatch:true });
 const applyMode = rpc.declare({ object:'luci.eip197', method:'apply', params:['mode','load'], reject:true, nobatch:true });
 const setTx = rpc.declare({ object:'luci.eip197', method:'tx', params:['mode'], reject:true, nobatch:true });
 const txLabels = {native:'Go 原生',batch:'Go 批量发送',ktls:'kTLS TX',eip:'EIP-197 优先'};
@@ -204,8 +205,68 @@ return view.extend({
 			closeTips.push(close);
 			return wrap;
 		};
+		const inspect = E('button',{type:'button','class':'ei-inspect'},'检查核心');
+		const inspected = E('small',{'class':'ei-inspected',role:'status'},'sing-box 核心');
+		const features = {tcp:'TCP 策略',ws:'WebSocket 接收',grpc:'gRPC Lite 接收'};
+		const marks = {};
+		let coreRequest=0, lastCheck='';
+		function cancelCheck() {
+			coreRequest++;
+			if (inspect.disabled) {
+				inspect.disabled=false;
+				inspect.textContent='检查核心';
+				if (!lastCheck) inspected.textContent='检查已中断，请重试';
+			}
+		}
+		// Check only on request, including when the saved policy is already
+		// selected. The timestamp identifies a snapshot, not a live verdict.
+		inspect.onclick=async()=>{
+			if (inspect.disabled || document.hidden || !root.isConnected) return;
+			const id=++coreRequest;
+			inspect.disabled=true;
+			inspect.textContent='检查中…';
+			if (!lastCheck) inspected.textContent='正在读取核心标记…';
+			const errors={absent:'未找到 sing-box',busy:'检查正在进行，请稍后重试',
+				limit:'检查超出资源限制',changed:'核心已变化，请重新检查',
+				timeout:'检查超时，请重试',unavailable:'无法读取核心文件'};
+			let error='检查失败，请核对后端版本或重试';
+			try {
+				const r=await bounded(inspectCore(),4000);
+				if (id!==coreRequest || document.hidden || !root.isConnected) return;
+				if (r?.ok!==true) {
+					if (known(errors,r?.error)) error=errors[r.error];
+					return;
+				}
+				if (!['running','installed'].includes(r.source) || !Number.isInteger(r.total) ||
+					r.total<1 || r.total>4 || !Object.keys(features).every(k=>
+						Number.isInteger(r.hits?.[k]) && r.hits[k]>=0 && r.hits[k]<=r.total)) return;
+				for (const key of Object.keys(features)) {
+					const n=r.hits[key], mark=marks[key];
+					mark.textContent=n===r.total?'已检出':n===0?'未检出':('部分 '+n+'/'+r.total);
+					mark.className=n===r.total?'ei-found':'ei-missing';
+				}
+				const source=r.source==='running'?'运行中核心':'已安装文件 · 未运行';
+				lastCheck=source+' · '+stamp();
+				inspected.textContent=lastCheck;
+				error='';
+			} catch (_) {
+				// Old rpcd versions have no core method. Never infer absence.
+			} finally {
+				if (id===coreRequest) {
+					if (error) {
+						inspected.textContent=error+(lastCheck?'。上次快照 · '+lastCheck:'');
+						for (const mark of Object.values(marks)) {
+							mark.className='';
+							if (!lastCheck) mark.textContent='—';
+						}
+					}
+					inspect.disabled=false;
+					inspect.textContent='检查核心';
+				}
+			}
+		};
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r16'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r19'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
 				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','“已保存”来自配置文件，“当前”来自驱动回读。先选择模式，再点应用。硬件就绪只表示通过自检，有吞吐需要同一代次的两个有效样本。软件模式下仍可能有其他硬件请求。速率不含 IPsec。')])
@@ -227,6 +288,16 @@ return view.extend({
 						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 加速','已保存的策略与当前策略文件可能不同。检测到进程也不能确认策略生效。PassWall 请选择配套的 sing-box，使用 TLS 1.3 和 AES-GCM。EIP-197 优先可尝试接管 Trojan TCP 收发。BPI-R4 配套核心还支持 WebSocket 和 gRPC Lite 的 TCP 下载解密，上传由 Go 处理。后两种传输需标准 TLS、有效证书和 SNI，关闭 uTLS、分片、早期数据和多路复用。条件不符时使用软件。切换只影响新连接，不重启 PassWall。统计为全机累计值，请核对硬件完成增量。')])]),
 					div('ei-controls',[txMode,txApply]), E('p',{'role':'status'},field('hint','small')),field('savedPolicy','small')
 				])
+			]),
+			div('ei-card ei-features',[
+				div('ei-feature-intro',[
+					div('ei-row',[E('h3',{},'加速功能'),E('small',{},'PassWall'),info('ei-core','关于核心检查',
+						'检查 sing-box 构建标记，不代表实际硬件吞吐。')]),
+					inspected
+				]),
+				div('ei-marks',Object.entries(features).map(([key,title])=>
+					div('ei-mark',[E('small',{},title),marks[key]=E('b',{},'待检查')]))),
+				inspect
 			]),
 			E('details',{'class':'ei-card ei-details'},[
 				E('summary',{},[E('span',{},'诊断详情'),E('small',{},'TLS · 硬件 · 驱动')]),
@@ -277,14 +348,15 @@ return view.extend({
 			const kernel=['ktls','eip'].includes(txMode.value);
 			const hw=current?.tls_registered==='1' && current.mode==='auto' && current.state==='ready';
 			const why=!current?'':kernel && !isCounter(current.tx_sw)?'未检测到 kTLS，请检查 kmod-tls。':
+				!txSelected && hw && current.saved?.tx_mode==='eip' && current.tx_mode!=='eip'?
+				'已保存 EIP-197 优先，当前未启用。请选择该策略并重新应用。':
 				txMode.value==='eip' && !hw?
 				'先启用硬件优先并通过自检。':
 				txMode.value==='eip' && current.tls_rx_registered!=='1'?
 				'未确认 RX 接口注册，下载可能仍由软件解密。':
 				txMode.value==='eip'?'仅影响新连接，请核对收发硬件完成增量。':
 				['batch','ktls'].includes(txMode.value)?'PassWall 使用 direct 转接时，此策略沿用 Go。如需尝试硬件加速，请选 EIP-197 优先。':
-				hw && current.saved?.tx_mode==='eip' && current.tx_mode!=='eip'?
-				'已保存 EIP-197 优先，当前未启用。请选择该策略并重新应用。':'';
+				'';
 			cells.hint.textContent=writable ? why : '';
 			txMode.disabled=busy || !writable || !current?.tx_mode;
 			txApply.disabled=txMode.disabled || (!txSelected && txMode.value===current?.tx_mode) ||
@@ -501,6 +573,7 @@ return view.extend({
 		};
 		controls();
 		function detach() {
+			cancelCheck();
 			generation++;
 			clearTimeout(warm);
 			for (const close of closeTips) close();
@@ -517,6 +590,7 @@ return view.extend({
 			generation++;
 			reading=false;
 			if (document.hidden) {
+				cancelCheck();
 				clearTimeout(warm);
 				return;
 			}
