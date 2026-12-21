@@ -98,3 +98,11 @@ for t in tests/unicast_*.py tests/wdma_*.py; do python3 -B "$t" || exit 1; done
 ```
 
 固件的有序源码和两份匹配的二进制由 firmware/unicast/build.py 共同校验。用 Zephyr SDK 0.17 的 xtensa-dc233c 工具链执行 `python3 -B firmware/unicast/build.py /tmp/unicast_code.h` 可逐字节核对生成结果。仅检查已提交文件时加 `--prebuilt`。
+
+## 专用 DMA 的离线三轮复核
+
+`python3 tools/verify_shadow.py series DIR` 仅读取已封存的数据，不打开网络或设备。仅适用于上文专用固件的版本 2 回显。正常组也是专用观察器在运行，原厂转发基线需另测。此组与 DPDK 工具目录中的四阶段独立接收端记录不可混用。
+
+在收集前独立保管 DIR/plan.json。字段为 direction（up、down 或 peer）、ipv6（布尔）、tokens（normal、paused、recovery 三个各不相同的非零 32 位无符号整数）、max_echo_ns（发送端本机测得的单次请求至回显上限，正整数，单位为纳秒，最多 2 秒）。门限应依据独立基线确定。三轮在同名子目录各保存 tx.json、rx.json、before.txt、after.txt。前后两轮不暂停，中间一轮要求 500 ms 暂停和本轮恢复位图。三轮必须有各自的新 canary 和回显标识，保持地址族、方向、队列掩码及承载标记的队列集合一致。更换拓扑后应重新分组。
+
+输出保留每轮输入摘要、各队列增量、环增量和发送端最大回显耗时。所有文件和计划一起回放时仍可自洽，不能认证物理端点、采集新鲜度或轮次顺序。请独立保存带外时序、板卡与启动代次、镜像及配置、队列所有权和真实停顿记录。回显只表明这些记录相符。专用固件调度 HPDMA 不能证明芯片自主分叉，也不能替代原包无损和满载验收。
