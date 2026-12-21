@@ -26,6 +26,27 @@ restore_ready() (
 	. /lib/upgrade/mtk_restore.sh
 	[ ! -s /tmp/nvme-device ] && [ ! -e /tmp/nvme-trial ] ||
 		die "当前使用 NVMe 根，请从内置系统恢复，避免回退后丢失配置。"
+	# A writable root does not imply that every import target is on it.
+	# Check only the listed files and their ancestors, not unrelated mounts.
+	# Archive names allow spaces but no control characters or backslashes.
+	awk '
+	FILENAME == "/proc/self/mountinfo" {
+		mountpoint = $5
+		gsub(/\\040/, " ", mountpoint)
+		mounted[mountpoint] = 1
+		next
+	}
+	{
+		n = split($0, parts, "/")
+		path = ""
+		for (i = 1; i <= n; i++) {
+			path = path "/" parts[i]
+			if (path in mounted) { shadow = 1; exit }
+		}
+	}
+	END { exit (shadow || !("/" in mounted)) }
+	' /proc/self/mountinfo files ||
+		die "备份中的文件或目录有独立挂载，无法确认写入内置配置分区。"
 	if [ ! -b /dev/fitrw ]; then
 		r4_config_ready restore || die "内置配置卷未完成启动，不能写入。"
 		exit 0
