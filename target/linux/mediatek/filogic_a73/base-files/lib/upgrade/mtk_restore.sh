@@ -245,13 +245,20 @@ r4_bounds() {
 # Match the mount ID's device number, the actual upper and its work directory.
 r4_persistent() {
 	local id
-	read -r id < /sys/class/block/fitrw/dev && [ -n "$id" ] || return 1
+	if [ "$1" = ubifs ]; then
+		[ ! -b /dev/fitrw ] || return 1
+	else
+		read -r id < /sys/class/block/fitrw/dev && [ -n "$id" ] || return 1
+	fi
 	awk -v id="$id" -v fs="$1" '
 	$5 == "/overlay" {
 		vol++
-		ok = $3 == id && $4 == "/" && $6 ~ /^rw(,|$)/ &&
-			$(NF-1) == "/dev/fitrw" && $(NF-2) ~ /^(ext4|f2fs)$/ &&
-			(!fs || $(NF-2) == fs)
+		ok = $4 == "/" && $6 ~ /^rw(,|$)/ && $NF ~ /^rw(,|$)/
+		if (fs == "ubifs")
+			ok = ok && $(NF-2) == "ubifs" && $(NF-1) ~ /^(\/dev\/)?ubi[0-9]+_[0-9]+$|^ubi[0-9]*:rootfs_data$/
+		else
+			ok = ok && $3 == id && $(NF-1) == "/dev/fitrw" &&
+				$(NF-2) ~ /^(ext4|f2fs)$/ && (!fs || $(NF-2) == fs)
 	}
 	$5 == "/" {
 		root++
@@ -298,6 +305,29 @@ r4_upgrade_idle() {
 	[ ! -b /dev/fitrw ] || r4_journal idle
 }
 
+# Export/keep may read an acknowledged external root. An in-place import
+# must update the internal upper from which a replacement slot is copied.
+r4_config_ready() {
+	local dev
+	[ -f /tmp/mtk-boot-ready ] && [ -f /tmp/mtk-preinit-ok ] &&
+		r4_upgrade_idle || return 1
+	if [ ! -b /dev/fitrw ]; then
+		r4_persistent ubifs || return 1
+	elif ! r4_persistent; then
+		[ "$1" = export ] && [ ! -e /tmp/nvme-trial ] && [ ! -e /.nvme-trial ] &&
+			read -r dev < /tmp/nvme-device && [ -n "$dev" ] || return 1
+		awk -v dev="$dev" '$5 == "/" {
+			roots++
+			ok = $3 == dev && $4 ~ /^\/[.](nvme|r4)-root\.[a-zA-Z0-9]+$/ &&
+				$6 ~ /^rw(,|$)/ && $(NF-2) == "ext4" &&
+				$(NF-1) ~ /^\/dev\/nvme[0-9]+n[0-9]+p[0-9]+$/
+		} END { exit !(roots == 1 && ok) }' /proc/self/mountinfo &&
+			nvme_check_running
+		return $?
+	fi
+	[ "$(readlink /overlay/.fs_state)" = 2 ]
+}
+
 r4_restore() (
 	local tar=/tmp/sysupgrade.tar name digest
 	umask 077
@@ -307,7 +337,7 @@ r4_restore() (
 	elif [ -f /sysupgrade.tgz ]; then
 		# UBIFS stores the compressed original on the persistent upper.
 		[ ! -e "$tar" ] && [ ! -b /dev/fitrw ] &&
-			grep -q ' /overlay ubifs rw,' /proc/mounts &&
+			r4_persistent ubifs &&
 			gzip -dc /sysupgrade.tgz > "$tar" &&
 			digest=$(r4_digest "$tar") && r4_check_config "$tar" || exit 1
 	else
@@ -329,7 +359,7 @@ r4_done() {
 	if [ -b /dev/fitrw ] || [ -e /tmp/nvme-trial ] || [ -e /tmp/mtk-pending ]; then
 		r4_root || return 1
 	else
-		grep -q ' /overlay ubifs rw,' /proc/mounts || return 1
+		r4_persistent ubifs || return 1
 	fi
 	if [ -e /tmp/mtk-pending ] || [ -e /tmp/sysupgrade.tar ] || [ -e /sysupgrade.tgz ]; then
 		r4_check_config "" && [ -s /tmp/mtk-restored ] &&
@@ -338,7 +368,7 @@ r4_done() {
 			[ "$(cat /tmp/mtk-pending)" = "$(cat /tmp/mtk-restored)" ] &&
 				r4_journal verify || return 1
 		else
-			[ -f /sysupgrade.tgz ] && grep -q ' /overlay ubifs rw,' /proc/mounts || return 1
+			[ -f /sysupgrade.tgz ] && r4_persistent ubifs || return 1
 		fi
 	elif [ -e /tmp/mtk-cleanup ]; then
 		r4_persistent ext4 && [ "$(readlink /overlay/.fs_state)" = 2 ] &&
@@ -349,6 +379,8 @@ r4_done() {
 	sync && mount_root done && sync || return 1
 	if [ -b /dev/fitrw ]; then
 		r4_root && { [ -f /tmp/nvme-trial ] || [ "$(readlink /overlay/.fs_state)" = 2 ]; } || return 1
+	else
+		r4_persistent ubifs && [ "$(readlink /overlay/.fs_state)" = 2 ] || return 1
 	fi
 	if [ -e /tmp/mtk-pending ]; then
 		r4_journal finish || return 1
