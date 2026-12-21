@@ -355,13 +355,24 @@ r4_restore() (
 )
 
 r4_done() {
-	[ -f /tmp/mtk-preinit-ok ] && [ ! -e /tmp/mtk-restore-failed ] || return 1
+	# Only for the S95done error message. Never use a stage as a receipt.
+	R4_DONE_STAGE=preinit-failure
+	[ ! -e /tmp/mtk-restore-failed ] || return 1
+	R4_DONE_STAGE=preinit-receipt
+	[ -f /tmp/mtk-preinit-ok ] || return 1
+	R4_DONE_STAGE=persistent-root
 	if [ -b /dev/fitrw ] || [ -e /tmp/nvme-trial ] || [ -e /tmp/mtk-pending ]; then
-		r4_root || return 1
+		# Retry only the initial internal mount observation. Never replay
+		# a trial, the filesystem commit or journal retirement.
+		r4_root || {
+			[ ! -e /tmp/nvme-device ] && [ ! -e /tmp/nvme-candidate ] &&
+				[ ! -e /tmp/nvme-trial ] && sleep 1 && r4_root || return 1
+		}
 	else
 		r4_persistent ubifs || return 1
 	fi
 	if [ -e /tmp/mtk-pending ] || [ -e /tmp/sysupgrade.tar ] || [ -e /sysupgrade.tgz ]; then
+		R4_DONE_STAGE=restore-verification
 		r4_check_config "" && [ -s /tmp/mtk-restored ] &&
 			[ "$(r4_digest /tmp/sysupgrade.tar)" = "$(cat /tmp/mtk-restored)" ] || return 1
 		if [ -e /tmp/mtk-pending ]; then
@@ -371,22 +382,29 @@ r4_done() {
 			[ -f /sysupgrade.tgz ] && r4_persistent ubifs || return 1
 		fi
 	elif [ -e /tmp/mtk-cleanup ]; then
+		R4_DONE_STAGE=cleanup-verification
 		r4_persistent ext4 && [ "$(readlink /overlay/.fs_state)" = 2 ] &&
 			r4_check_config "" || return 1
 	elif [ -b /dev/fitrw ]; then
+		R4_DONE_STAGE=idle-journal
 		r4_journal idle || return 1
 	fi
+	R4_DONE_STAGE=mount-root-done
 	sync && mount_root done && sync || return 1
+	R4_DONE_STAGE=committed-root
 	if [ -b /dev/fitrw ]; then
 		r4_root && { [ -f /tmp/nvme-trial ] || [ "$(readlink /overlay/.fs_state)" = 2 ]; } || return 1
 	else
 		r4_persistent ubifs && [ "$(readlink /overlay/.fs_state)" = 2 ] || return 1
 	fi
 	if [ -e /tmp/mtk-pending ]; then
+		R4_DONE_STAGE=journal-finish
 		r4_journal finish || return 1
 	elif [ -e /tmp/mtk-cleanup ]; then
+		R4_DONE_STAGE=journal-cleanup
 		r4_journal cleanup && rm -f /tmp/mtk-cleanup || return 1
 	fi
+	R4_DONE_STAGE=boot-receipt
 	rm -f /sysupgrade.tgz /tmp/sysupgrade.tar /tmp/mtk-restored /tmp/mtk-pending &&
 		sync && touch /tmp/mtk-boot-ready
 }
