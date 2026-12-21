@@ -92,7 +92,7 @@ let dev = r.devices.zzz;
 dev.handler_data = { old: { ifname: "ra0" } };
 dev.procs = [ { pid: 3, exe: "example" } ];
 call("reconf","zzz");
-step("setup zzz", 75 << 8);
+step("setup zzz", """ + str(int(sys.argv[2]) if len(sys.argv) > 2 else 75 << 8) + """);
 assert(!global.job && dev.state=="up" && dev.handler_data.old.ifname=="ra0");
 assert(dev.retry_setup_failed && length(dev.procs)==1 && dev.procs[0].pid==3);
 call("reconf","zzz");

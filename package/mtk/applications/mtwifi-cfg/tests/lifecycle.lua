@@ -209,6 +209,25 @@ os.execute = function(cmd)
 end
 
 local load = assert(loadfile("files/mtwifi-cfg/mtwifi_cfg"))
+-- Exercise the real setup action in the wrapper subprocess. Use the same
+-- in-memory L1, driver and JSON fixtures as the lifecycle tests.
+if arg[1] == "bad-bawin" then
+    reset()
+    arg = {"setup"}
+    package.loaded.cjson.decode = function()
+        return {device = "MT7990_1_1", config = {band = "2g", htmode = "EHT40"},
+            interfaces = {["0"] = {mtwifi_ifname = "ra0",
+                config = {mode = "ap", encryption = "none", ssid = "test", bawinsize = "1025"}}}}
+    end
+    local exit = os.exit
+    os.exit = function(code)
+        assert(table.concat(logs, " "):find("INVALID_BA_WIN_SIZE", 1, true))
+        assert(#calls == 0)
+        exit(code)
+    end
+    load()
+    error("invalid BA window accepted")
+end
 arg = {}
 local function setup(count, radius)
     local cfg = {device = faults.target or "MT7990_1_2", config = {band = "5g", htmode = "EHT80",
@@ -723,4 +742,64 @@ test("legacy DBDC uses its own primary and leaves an identical card alone", func
     assert(setup(1))
     expect("rai0/down ra0/down ra0/up ra0/down ra0/up rai0/up reconf/MT7992_2_1")
     assert(ticks == 3 and devices.zz0 == 31 and devices.zzi0 == 32)
+end)
+
+local function bawin_cfg(htmode, ap0, ap1)
+    local cfg = {device = "MT7990_1_2", config = {band = "5g", htmode = htmode,
+        country = "CN", channel = 36}, interfaces = {}}
+    local list = {ap0, ap1}
+    for i, opts in ipairs(list) do
+        local ap = {mode = "ap", ssid = "test" .. (i - 1), encryption = "none", mlo = false}
+        for k, v in pairs(opts or {}) do ap[k] = v end
+        cfg.interfaces[tostring(i - 1)] = {mtwifi_ifname = "rai" .. (i - 1), config = ap}
+    end
+    return cfg
+end
+
+test("per-BSS Block ACK window size override and mode ceiling clamping", function()
+    assert(mtwifi_cfg_setup(bawin_cfg("EHT80", {bawinsize = "256"}, {})))
+    assert(fields(target).HT_BAWinSize == "256;1024")
+    assert(mtwifi_cfg_setup(bawin_cfg("EHT80", {bawinsize = 64}, {bawinsize = "0512"})))
+    assert(fields(target).HT_BAWinSize == "64;512")
+    assert(mtwifi_cfg_setup(bawin_cfg("HE80", {bawinsize = "64"}, {bawinsize = "512"})))
+    assert(fields(target).HT_BAWinSize == "64;256")
+    assert(mtwifi_cfg_setup(bawin_cfg("VHT80", {bawinsize = "256"}, {})))
+    assert(fields(target).HT_BAWinSize == "64;64")
+end)
+
+test("invalid Block ACK window size is rejected on active APs and ignored when disabled", function()
+    local original = disk[target]
+    for _, bad in ipairs({"0", 0, "-1", "1025", 1025, "64.5", 64.5, "1e2", "0x40", "abc", true}) do
+        logs, calls = {}, {}
+        local ok, reason = mtwifi_cfg_setup(bawin_cfg("EHT80", {}, {bawinsize = bad}))
+        assert(not ok and reason == 75, "unsafe rejection for " .. tostring(bad))
+        assert(logged("INVALID_BA_WIN_SIZE"), "missing error for " .. tostring(bad))
+        assert(disk[target] == original)
+        expect("")
+    end
+    assert(mtwifi_cfg_setup(bawin_cfg("EHT80", {bawinsize = "256"}, {disabled = "1", bawinsize = "invalid"})))
+    assert(fields(target).HT_BAWinSize == "256;1024")
+end)
+
+test("Block ACK defaults, clearing and re-enabling a BSS", function()
+    for mode, expected in pairs({EHT80 = "1024;1024", HE80 = "256;256", VHT80 = "64;64"}) do
+        assert(mtwifi_cfg_setup(bawin_cfg(mode, {bawinsize = "1"}, {bawinsize = 32})))
+        assert(fields(target).HT_BAWinSize == "1;32")
+        assert(mtwifi_cfg_setup(bawin_cfg(mode, {bawinsize = ""}, {})))
+        assert(fields(target).HT_BAWinSize == expected)
+    end
+    local ap = {disabled = "1", bawinsize = "128"}
+    assert(mtwifi_cfg_setup(bawin_cfg("EHT80", {}, ap)))
+    assert(fields(target).HT_BAWinSize == "1024;1024")
+    ap.disabled = "0"
+    assert(mtwifi_cfg_setup(bawin_cfg("EHT80", {}, ap)))
+    assert(fields(target).HT_BAWinSize == "1024;128")
+end)
+
+test("STA has no AP Block ACK override", function()
+    local cfg = bawin_cfg("HE80", {bawinsize = 32}, {mode = "sta", bawinsize = "invalid"})
+    cfg.interfaces["1"].mtwifi_ifname = "apclii0"
+    devices.apclii0 = 14
+    assert(mtwifi_cfg_setup(cfg))
+    assert(fields(target).HT_BAWinSize == "32")
 end)

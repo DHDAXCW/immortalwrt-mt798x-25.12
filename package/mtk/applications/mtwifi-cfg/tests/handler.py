@@ -61,3 +61,17 @@ with tempfile.TemporaryDirectory() as folder:
         assert (proc.returncode, calls.read_text().split()) == (code, events.split()), (
             op, setup, notify, guard, retry, proc.returncode, calls.read_text())
         print("ok -", op, setup, notify, guard, retry, events)
+
+    # Optional end-to-end path: propagate the actual child exit through
+    # BusyBox ash and pass the resulting wait status to the ucode dispatcher.
+    if len(sys.argv) > 2:
+        import shlex
+        script = mocks.replace('setup) return "$setup"', 'setup) (cd ' +
+            shlex.quote(str(Path.cwd())) + ' && lua5.1 tests/lifecycle.lua bad-bawin); return $?')
+        calls.write_text("")
+        proc = subprocess.run([*shell, "-c", lib + script + "test_op=setup; notify=0\n" + handler,
+                               "mtwifi.sh", "mtwifi", "setup", "zzz", "{}"], cwd=folder)
+        print("invalid bawinsize wrapper", proc.returncode, calls.read_text().split(), flush=True)
+        assert proc.returncode == 75 and calls.read_text().split() == ["setup"]
+        subprocess.run([sys.executable, "tests/dispatcher.py", sys.argv[2],
+                        str(proc.returncode << 8)], check=True)
