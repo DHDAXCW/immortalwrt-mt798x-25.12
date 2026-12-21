@@ -85,3 +85,28 @@ EIP 优先策略下，Go 先读完握手时缓存的 TLS 记录，再尝试在�
 核心或 Go 工具链更新时，在替换运行版本前使用候选包核验 TLS 收发、分片、direct 转接、
 软件回退和内容一致性。保留已通过的版本用于回退。单凭版本号或策略文件不能证明硬件已接管。
 同一版本可由不同工具链、编译选项和补丁构建。生产环境用实际运行进程及收发完成量复核。
+
+## BPI-R4（MT7990）与 PassWall
+
+使用仓库根目录的 `defconfig/mt7988_mt7990.config`，其中已选 PassWall、完整版 sing-box、EIP-197 和 SDK 构建选项。
+在该组合下，25.12 软件源的 sing-box 1.12.25 配方锁定至 1.14.10，并核验源码 SHA-256。
+不需要改写 feeds。请勿在 PassWall 内单独更新为未打补丁的核心。
+
+1. 在 PassWall 选择 sing-box 类型的 Trojan 节点，使用 `/usr/bin/sing-box`，关闭多路复用。
+2. 在 LuCI 的 MTK → EIP-197 选择硬件优先，首次加载前确认有本地恢复手段。自检通过后在「PassWall · Trojan 加速」选择「EIP-197 优先」并应用。
+3. 新建连接并检查下表。调试日志中的 installed=true 代表内核接受了接收设置。对比传输前后的 TLS 硬件完成记录与字节，同时检查认证失败数和传输内容。计数覆盖全机。
+4. 恢复时先选择「Go 原生」，再按需切回「软件模式」。连接池中的现有会话可能持续到断开。
+
+| Trojan 传输 | 尝试交给 EIP-197 的方向 | 附加条件 |
+| --- | --- | --- |
+| TCP | 发送和接收 | 标准 TLS 或 uTLS，可使用 direct 转接和 record_fragment |
+| WebSocket | 仅接收 | 标准 TLS，无 Early Data，ALPN 为空或 http/1.1 |
+| gRPC Lite | 仅接收 | 标准 TLS，ALPN 为 h2，不能编入 with_grpc |
+
+三者均要求 TLS 1.3 AES-GCM。WS 和 gRPC Lite 需校验证书并启用 SNI，关闭 uTLS、ECH、Reality、分片和手动 kTLS。
+PassWall 未指定 network 时，单独的 TCP 连接池允许两种传输尝试接管接收。UDP 继续使用原有通道。
+对 detour 检查实际出口类型，代理链和选择器不会接管。握手后仍有缓冲数据时保留 Go 接收。
+调试日志标记为 `MTK-WS-RX/1` 和 `MTK-GRPCLite-RX/1`。以下命令可单独关闭两项实验功能。
+```sh
+make package/feeds/packages/sing-box/compile MTK_TROJAN_WS_RX=n MTK_TROJAN_GRPC_RX=n
+```

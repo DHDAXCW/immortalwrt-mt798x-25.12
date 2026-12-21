@@ -8,9 +8,9 @@ const getRate = rpc.declare({ object:'luci.eip197.rates', method:'read', reject:
 const getStatus = rpc.declare({ object:'luci.eip197', method:'status', params:['history'], reject:true, nobatch:true });
 const applyMode = rpc.declare({ object:'luci.eip197', method:'apply', params:['mode','load'], reject:true, nobatch:true });
 const setTx = rpc.declare({ object:'luci.eip197', method:'tx', params:['mode'], reject:true, nobatch:true });
-const txLabels = {native:'Go 原生',batch:'Go 批量发送',ktls:'kTLS TX',eip:'kTLS TX · EIP-197 优先'};
+const txLabels = {native:'Go 原生',batch:'Go 批量发送',ktls:'kTLS TX',eip:'EIP-197 优先'};
 const messages = {
-	core:'无法确认 sing-box 支持 MTK 发送策略。请检查运行中的核心，或选择 Go 原生。',
+	core:'无法确认 sing-box 支持 MTK 加速策略。请检查运行中的核心，或选择 Go 原生。',
 	tls:'系统未提供 kTLS TX，请检查 kmod-tls。',
 	board:'仅支持 MT7988A', device:'未找到 EIP-197 设备节点', occupied:'硬件已被其他驱动占用',
 	network:'HNAT 尚未加载', module:'未安装匹配当前内核的 EIP 模块',
@@ -137,7 +137,7 @@ return view.extend({
 			})
 		]);
 		let txSelected=false;
-		const txMode=E('select',{'aria-label':'Trojan 发送策略'},Object.entries(txLabels).map(([value,name])=>E('option',{value},name)));
+		const txMode=E('select',{'aria-label':'PassWall · Trojan 加速'},Object.entries(txLabels).map(([value,name])=>E('option',{value},name)));
 		txMode.selectedIndex=-1;
 		const txApply=E('button',{type:'button',disabled:true},'应用策略');
 		const graph = div('ei-graph');
@@ -223,8 +223,8 @@ return view.extend({
 					div('ei-controls',[mode,apply]),note,field('savedMode','small')
 				]),
 				div('ei-setting ei-tx',[
-					div('ei-row ei-card-head',[E('h3',{},'Trojan 发送策略'),
-						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','已保存的策略与当前策略文件可能不同。检测到进程也不能确认策略生效。仅对新建 Trojan TCP 连接生效，重启后按保存的策略恢复，条件不足时保留 Go。kTLS 适用于标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM。EIP 优先时，配套核心和驱动也可接管接收，条件不足时由 Go 接收。RX 诊断与 TX 独立，注册不代表实际完成，统计覆盖全机，不能与 Lookaside 直接叠加。不修改或重启 PassWall。')])]),
+					div('ei-row ei-card-head',[E('h3',{},'PassWall · Trojan 加速'),
+						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 加速','已保存的策略与当前策略文件可能不同。检测到进程也不能确认策略生效。PassWall 请选择配套的 sing-box，使用 TLS 1.3 和 AES-GCM。EIP-197 优先可尝试接管 Trojan TCP 收发。BPI-R4 配套核心还支持 WebSocket 和 gRPC Lite 的 TCP 下载解密，上传由 Go 处理。后两种传输需标准 TLS、有效证书和 SNI，关闭 uTLS、分片、早期数据和多路复用。条件不符时使用软件。切换只影响新连接，不重启 PassWall。统计为全机累计值，请核对硬件完成增量。')])]),
 					div('ei-controls',[txMode,txApply]), E('p',{'role':'status'},field('hint','small')),field('savedPolicy','small')
 				])
 			]),
@@ -278,7 +278,8 @@ return view.extend({
 			const hw=current?.tls_registered==='1' && current.mode==='auto' && current.state==='ready';
 			const why=!current?'':kernel && !isCounter(current.tx_sw)?'未检测到 kTLS，请检查 kmod-tls。':
 				txMode.value==='eip' && !hw?
-				'先启用硬件优先并通过自检。':'';
+				'先启用硬件优先并通过自检。':txMode.value==='eip'?
+				'配套 sing-box 支持 TCP 收发、WS 和 gRPC Lite 接收。仅影响新连接。':'';
 			cells.hint.textContent=writable ? why : '';
 			txMode.disabled=busy || !writable || !current?.tx_mode;
 			txApply.disabled=txMode.disabled || (!txSelected && txMode.value===current?.tx_mode) ||
@@ -474,7 +475,7 @@ return view.extend({
 			busy=true; generation++; controls();
 			try {
 				const result=await setTx(txMode.value);
-				if(!result.ok) throw new Error(messages[result.error]||'发送策略切换失败');
+				if(!result.ok) throw new Error(messages[result.error]||'加速策略切换失败');
 				txSelected=false;
 			} catch(e) { ui.addNotification(null,E('p',{},e.message),'error'); }
 			finally { busy=false; reading=false; await refresh(); controls(); }

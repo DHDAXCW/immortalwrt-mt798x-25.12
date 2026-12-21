@@ -1,4 +1,20 @@
 # SPDX-License-Identifier: GPL-2.0-only
+# The 25.12 packages feed still ships 1.12.25. Pin only this known
+# full recipe for the BPI-R4 PassWall build, before PKG_BUILD_DIR and
+# Download/default are expanded. Rebind all immediate feed variables.
+ifeq ($(CONFIG_TARGET_mediatek_filogic_DEVICE_bananapi_bpi-r4):$(CONFIG_PACKAGE_luci-app-passwall):$(CONFIG_PACKAGE_luci-app-eip197),y:y:y)
+  ifeq ($(PKG_VERSION),1.12.25)
+    PKG_VERSION:=1.14.10
+    PKG_RELEASE:=2
+    PKG_SOURCE:=sing-box-$(PKG_VERSION).tar.gz
+    PKG_SOURCE_URL:=https://codeload.github.com/SagerNet/sing-box/tar.gz/v$(PKG_VERSION)?
+    PKG_HASH:=c7c296e8fd4dea034a05faf1e6b745bf7fb3575558fdf8c76924e9113a8b7056
+    GO_PKG_LDFLAGS_X:=$(GO_PKG)/constant.Version=$(PKG_VERSION)
+  endif
+  MTK_TROJAN_WS_RX ?= y
+  MTK_TROJAN_GRPC_RX ?= y
+endif
+
 # Only enable audited cores. The patch uses internal Go TLS layouts, so a
 # clean patch alone is not proof of compatibility. Builders may opt in an
 # additional tested release by exact version, never by range or wildcard.
