@@ -88,8 +88,9 @@ EIP 优先策略下，Go 先读完握手时缓存的 TLS 记录，再尝试在�
 
 ## BPI-R4（MT7990）与 PassWall
 
-使用仓库根目录的 `defconfig/mt7988_mt7990.config`，其中已选 PassWall、完整版 sing-box、EIP-197 和 SDK 构建选项。
-在该组合下，25.12 软件源的 sing-box 1.12.25 配方锁定至 1.14.10，并核验源码 SHA-256。
+仓库示例 `defconfig/mt7988_mt7990.config` 默认不选 SDK、PassWall 和 sing-box。选包以固件构建实际使用的 defconfig 为准。
+BPI-R4 Wi-Fi 7 的 `immortalwrt/MTK/defconfig` 采用 filogic_a73，当前未选择 WebSocket 和 gRPC Lite 接收扩展。
+普通 filogic 的 BPI-R4 在同时选中 PassWall、EIP-197 和完整版 sing-box 时，会将 1.12.25 配方锁定至 1.14.10，并核验源码 SHA-256。
 不需要改写 feeds。请勿在 PassWall 内单独更新为未打补丁的核心。
 
 1. 在 PassWall 选择 sing-box 类型的 Trojan 节点，使用 `/usr/bin/sing-box`，关闭多路复用。
