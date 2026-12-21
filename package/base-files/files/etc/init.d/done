@@ -19,6 +19,11 @@ boot() {
 				exit 1
 			}
 		) || r4_rc=1
+		# Sourcing a helper can exit the subshell before r4_done runs.
+		if [ "$r4_rc" = 0 ] && [ ! -f /tmp/mtk-boot-ready ]; then
+			echo "BPI-R4: missing boot confirmation receipt" >&2
+			r4_rc=1
+		fi
 	else
 		mount_root done
 		rm -f /sysupgrade.tgz && sync

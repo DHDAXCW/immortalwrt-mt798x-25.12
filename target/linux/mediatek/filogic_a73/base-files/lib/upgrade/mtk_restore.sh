@@ -390,7 +390,11 @@ r4_done() {
 		r4_journal idle || return 1
 	fi
 	R4_DONE_STAGE=mount-root-done
-	sync && mount_root done && sync || return 1
+	sync && mount_root done && sync || {
+		# An old .fs_state=2 cannot override a failed commit this boot.
+		touch /tmp/mtk-restore-failed || rm -f /tmp/mtk-preinit-ok
+		return 1
+	}
 	R4_DONE_STAGE=committed-root
 	if [ -b /dev/fitrw ]; then
 		r4_root && { [ -f /tmp/nvme-trial ] || [ "$(readlink /overlay/.fs_state)" = 2 ]; } || return 1
