@@ -19,6 +19,36 @@ case "$op" in
 	restore|verify|upgrade|preserve) input=$2 ;;
 	*) exit 1 ;;
 esac
+
+# A successful tar comparison on ramoverlay cannot survive the LuCI reboot.
+# Check the live root as well as this boot's completion before importing.
+restore_ready() (
+	# Only a mounted NAND overlay can legitimately lack fitrw (see r4_done).
+	if [ ! -b /dev/fitrw ]; then
+		grep -q ' /overlay ubifs rw,' /proc/mounts
+		exit $?
+	fi
+	[ -f /tmp/mtk-boot-ready ] && [ -f /tmp/mtk-preinit-ok ] || exit 1
+	. /lib/upgrade/mtk_restore.sh
+	r4_upgrade_idle || exit 1
+	if r4_persistent; then
+		[ "$(readlink /overlay/.fs_state)" = 2 ]
+		exit $?
+	fi
+	# S96 removes the trial files after a successful full-root pivot.
+	# Match the recorded device too. nvme_check_running checks its image.
+	[ -s /tmp/nvme-device ] && read -r dev < /tmp/nvme-device &&
+		awk -v dev="$dev" '$5 == "/" {
+			roots++
+			ok = $3 == dev && $6 ~ /^rw(,|$)/ && $(NF-2) == "ext4" &&
+				$(NF-1) ~ /^\/dev\/nvme[0-9]+n[0-9]+p[0-9]+$/
+		} END { exit !(roots == 1 && ok) }' /proc/self/mountinfo
+)
+
+case "$op" in
+	preview|apply|restore)
+		restore_ready || die "持久存储未就绪，未执行恢复。请等待启动完成或检查配置分区挂载状态。" ;;
+esac
 work=$(mktemp -d /tmp/mtk-backup.XXXXXX) || die "临时目录不可用"
 lock=/tmp/.mtk-restore
 locked=0
@@ -161,8 +191,9 @@ fi
 tar -C / -cf undo --verbatim-files-from -T old &&
 	tar -C data -cf ready --verbatim-files-from -T files ||
 	die "无法暂存原始配置或恢复数据"
+restore_ready || die "持久存储未就绪，未执行恢复。"
 writing=1
-tar -C / -xpf ready --unlink-first && tar -C / -df ready && nvme_check_running && sync ||
+tar -C / -xpf ready --unlink-first && tar -C / -df ready && nvme_check_running && sync && restore_ready ||
 	die "写入或回读校验失败"
 if [ "$refresh" = 1 ]; then
 	# Invalidate the old selection only after verification. The existing
