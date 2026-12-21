@@ -104,9 +104,12 @@ EIP 优先策略下，Go 先读完握手时缓存的 TLS 记录，再尝试在�
 | gRPC Lite | 仅接收 | 标准 TLS，ALPN 为 h2，不能编入 with_grpc |
 
 三者均要求 TLS 1.3 AES-GCM。WS 和 gRPC Lite 需校验证书并启用 SNI，关闭 uTLS、ECH、Reality、分片和手动 kTLS。
+r18 允许 PassWall 在未启用 Early Data 时写入默认的 Sec-WebSocket-Protocol 头名称。启用 Early Data 或使用其他头名称仍走 Go。
+PassWall 自动添加 direct 转接时，只有「EIP-197 优先」尝试接管。仅选 kTLS TX 或批量发送时沿用 Go。
+如果在软件模式下重启，恢复硬件优先后请重新应用 EIP-197 优先。页面提示的核心标记仅供核对构建能力。
 PassWall 未指定 network 时，单独的 TCP 连接池允许两种传输尝试接管接收。UDP 继续使用原有通道。
 对 detour 检查实际出口类型，代理链和选择器不会接管。握手后仍有缓冲数据时保留 Go 接收。
-调试日志标记为 `MTK-WS-RX/1` 和 `MTK-GRPCLite-RX/1`。以下命令可单独关闭两项实验功能。
+调试日志标记为 `MTK-WS-RX/2` 和 `MTK-GRPCLite-RX/1`。以下命令可单独关闭两项实验功能。
 ```sh
 make package/feeds/packages/sing-box/compile MTK_TROJAN_WS_RX=n MTK_TROJAN_GRPC_RX=n
 ```

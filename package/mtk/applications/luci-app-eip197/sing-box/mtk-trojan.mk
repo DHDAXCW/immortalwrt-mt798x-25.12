@@ -5,7 +5,7 @@
 ifeq ($(CONFIG_TARGET_mediatek_filogic_DEVICE_bananapi_bpi-r4):$(CONFIG_PACKAGE_luci-app-passwall):$(CONFIG_PACKAGE_luci-app-eip197),y:y:y)
   ifeq ($(PKG_VERSION),1.12.25)
     PKG_VERSION:=1.14.10
-    PKG_RELEASE:=2
+    PKG_RELEASE:=3
     PKG_SOURCE:=sing-box-$(PKG_VERSION).tar.gz
     PKG_SOURCE_URL:=https://codeload.github.com/SagerNet/sing-box/tar.gz/v$(PKG_VERSION)?
     PKG_HASH:=c7c296e8fd4dea034a05faf1e6b745bf7fb3575558fdf8c76924e9113a8b7056
@@ -48,7 +48,7 @@ define MTK/TrojanPrepare
 endef
 Hooks/Prepare/Post += MTK/TrojanPrepare
 
-# Explicit build experiments only. The default binary has neither reader.
+# Both readers are opt-in outside the BPI-R4 PassWall profile.
 MTK_TROJAN_RX_TAGS = $(if $(filter y,$(MTK_TROJAN_WS_RX)),mtk_trojan_ws_rx) $(if $(filter y,$(MTK_TROJAN_GRPC_RX)),mtk_trojan_grpc_rx)
 MTK_TROJAN_TAG_LIST = $(subst $(comma), ,$(GO_PKG_TAGS))
 
@@ -79,7 +79,7 @@ define MTK/TrojanVerify
 	LC_ALL=C grep -aFq 'Trojan kTLS TX active' "$(GO_PKG_BUILD_BIN_DIR)/sing-box" && \
 	LC_ALL=C grep -aFq 'Trojan kTLS RX active' "$(GO_PKG_BUILD_BIN_DIR)/sing-box" || \
 	{ echo "MTK Trojan: sing-box $(PKG_VERSION) missing acceleration markers" >&2; exit 1; }
-	$(call MTK/TrojanCheckRX,mtk_trojan_ws_rx,MTK-WS-RX/1)
+	$(call MTK/TrojanCheckRX,mtk_trojan_ws_rx,MTK-WS-RX/2)
 	$(call MTK/TrojanCheckRX,mtk_trojan_grpc_rx,MTK-GRPCLite-RX/1)
 	@echo "MTK Trojan: verified sing-box $(PKG_VERSION) ($(BUILD_VARIANT))"
 endef

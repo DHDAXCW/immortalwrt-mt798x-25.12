@@ -965,7 +965,7 @@
 +}
 --- /dev/null
 +++ b/protocol/trojan/mtk_transport.go
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,101 @@
 +//go:build linux && go1.25 && badlinkname && (mtk_trojan_ws_rx || (mtk_trojan_grpc_rx && !with_grpc))
 +
 +package trojan
@@ -999,7 +999,10 @@
 +	}
 +	switch v.Type {
 +	case C.V2RayTransportTypeWebsocket:
-+		if mtkWebsocketRX == "" || v.WebsocketOptions.MaxEarlyData != 0 || v.WebsocketOptions.EarlyDataHeaderName != "" {
++		// PassWall always writes this header name, even with Early Data off.
++		ws := v.WebsocketOptions
++		if mtkWebsocketRX == "" || ws.MaxEarlyData != 0 ||
++			(ws.EarlyDataHeaderName != "" && ws.EarlyDataHeaderName != "Sec-WebSocket-Protocol") {
 +			return cfg
 +		}
 +	case C.V2RayTransportTypeGRPC:
@@ -1066,7 +1069,7 @@
 +}
 --- /dev/null
 +++ b/protocol/trojan/mtk_transport_gate_test.go
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,138 @@
 +//go:build linux && go1.25 && badlinkname && (mtk_trojan_ws_rx || (mtk_trojan_grpc_rx && !with_grpc))
 +
 +package trojan
@@ -1135,8 +1138,17 @@
 +				}
 +				o = base()
 +				o.Transport.WebsocketOptions.EarlyDataHeaderName = "Sec-WebSocket-Protocol"
++				if (h.mtkTransportTLS(o) != h.tlsConfig) != allowed {
++					t.Error("PassWall default header with Early Data disabled")
++				}
++				o.Transport.WebsocketOptions.MaxEarlyData = 32
 +				if h.mtkTransportTLS(o) != h.tlsConfig {
-+					t.Error("early data header")
++					t.Error("PassWall header with active Early Data")
++				}
++				o.Transport.WebsocketOptions.MaxEarlyData = 0
++				o.Transport.WebsocketOptions.EarlyDataHeaderName = "X-Early"
++				if h.mtkTransportTLS(o) != h.tlsConfig {
++					t.Error("custom early data header")
 +				}
 +			}
 +			h.tlsConfig = nil
@@ -1228,4 +1240,4 @@
 +
 +package trojan
 +
-+func init() { mtkWebsocketRX = "MTK-WS-RX/1" }
++func init() { mtkWebsocketRX = "MTK-WS-RX/2" }

@@ -278,8 +278,13 @@ return view.extend({
 			const hw=current?.tls_registered==='1' && current.mode==='auto' && current.state==='ready';
 			const why=!current?'':kernel && !isCounter(current.tx_sw)?'未检测到 kTLS，请检查 kmod-tls。':
 				txMode.value==='eip' && !hw?
-				'先启用硬件优先并通过自检。':txMode.value==='eip'?
-				'配套 sing-box 支持 TCP 收发、WS 和 gRPC Lite 接收。仅影响新连接。':'';
+				'先启用硬件优先并通过自检。':
+				txMode.value==='eip' && current.tls_rx_registered!=='1'?
+				'未确认 RX 接口注册，下载可能仍由软件解密。':
+				txMode.value==='eip'?'仅影响新连接，请核对收发硬件完成增量。':
+				['batch','ktls'].includes(txMode.value)?'PassWall 使用 direct 转接时，此策略沿用 Go。如需尝试硬件加速，请选 EIP-197 优先。':
+				hw && current.saved?.tx_mode==='eip' && current.tx_mode!=='eip'?
+				'已保存 EIP-197 优先，当前未启用。请选择该策略并重新应用。':'';
 			cells.hint.textContent=writable ? why : '';
 			txMode.disabled=busy || !writable || !current?.tx_mode;
 			txApply.disabled=txMode.disabled || (!txSelected && txMode.value===current?.tx_mode) ||
@@ -476,6 +481,10 @@ return view.extend({
 			try {
 				const result=await setTx(txMode.value);
 				if(!result.ok) throw new Error(messages[result.error]||'加速策略切换失败');
+				if (Array.isArray(result.missing_rx)) {
+					const names=['ws','grpc'].filter(k=>result.missing_rx.includes(k)).map(k=>k==='ws'?'WS':'gRPC Lite');
+					if (names.length) ui.addNotification(null,E('p',{},'策略已应用。部分核心缺少 '+names.join('、')+' 接收标记，请核对 sing-box 版本。'),'warning');
+				}
 				txSelected=false;
 			} catch(e) { ui.addNotification(null,E('p',{},e.message),'error'); }
 			finally { busy=false; reading=false; await refresh(); controls(); }

@@ -308,11 +308,14 @@ def clear_guard():
         sync_etc()
 
 
-def supports_policy(path, seen):
+def supports_policy(path, seen, missing=None):
     # The policy reader and its kTLS success message are part of the MTK
     # implementation, not upstream sing-box. This is not a signature check.
     markers = (POLICY.encode(), b'Trojan kTLS TX active')
-    overlap = max(map(len, markers)) - 1
+    # Check optional readers only for an explicit EIP action. A missing
+    # reader does not disable plain Trojan TCP or the other transport.
+    readers = {b'MTK-WS-RX/2': 'ws', b'MTK-GRPCLite-RX/1': 'grpc'} if missing is not None else {}
+    overlap = max(map(len, markers + tuple(readers))) - 1
     try:
         with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
             st = os.fstat(f.fileno())
@@ -332,16 +335,22 @@ def supports_policy(path, seen):
                 remaining -= len(chunk)
                 chunk = tail + chunk
                 markers = tuple(m for m in markers if m not in chunk)
-                if not markers:
-                    seen.add(identity)
-                    return True
+                if readers:
+                    readers = {m: name for m, name in readers.items() if m not in chunk}
+                if not markers and not readers:
+                    break
                 tail = chunk[-overlap:]
+            if not markers:
+                if missing is not None:
+                    missing.update(readers.values())
+                seen.add(identity)
+                return True
     except OSError:
         pass
     return False
 
 
-def compatible_core():
+def compatible_core(missing=None):
     # Only on policy changes, never on a poll. A newly installed binary
     # cannot vouch for an older process still serving connections.
     paths = [name[:-4] + 'exe' for name in glob.glob('/proc/[0-9]*/comm')
@@ -349,10 +358,10 @@ def compatible_core():
     if not paths:
         paths = [p for p in ('/usr/bin/sing-box', '/usr/bin/singbox') if os.path.exists(p)]
     seen = set()
-    return bool(paths) and all(supports_policy(path, seen) for path in paths)
+    return bool(paths) and all(supports_policy(path, seen, missing) for path in paths)
 
 
-def tx(mode, boot=False):
+def tx(mode, boot=False, missing=None):
     if mode in ('ktls', 'eip'):
         state = status(diagnostics=False)
         if 'tx_sw' not in state:
@@ -360,7 +369,7 @@ def tx(mode, boot=False):
         if mode == 'eip' and (state.get('tls_registered') != '1' or
                               state.get('mode') != 'auto' or state['state'] != 'ready'):
             return 'health'
-    if mode != 'native' and not compatible_core():
+    if mode != 'native' and not compatible_core(missing if mode == 'eip' else None):
         return 'core'
     previous = status(diagnostics=False)['tx_mode']
     if previous != mode:
@@ -400,7 +409,7 @@ def restore():
     return error or tx_error
 
 
-def run_locked(action, data):
+def run_locked(action, data, missing=None):
     with open(LOCK, 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == 'restore':
@@ -408,7 +417,7 @@ def run_locked(action, data):
         if action == 'tx':
             if set(data) != {'mode'} or data['mode'] not in TX_MODES:
                 return 'invalid'
-            return tx(data['mode'])
+            return tx(data['mode'], missing=missing)
         if set(data) != {'mode', 'load'} or type(data['load']) is not bool or data['mode'] not in ('cpu', 'auto'):
             return 'invalid'
         if data['load'] and data['mode'] != 'auto':
@@ -500,7 +509,10 @@ def main():
         if not isinstance(data, dict):
             raise ValueError
         data.pop('ubus_rpc_session', None)
-        error = run_locked(sys.argv[2], data)
+        missing = set()
+        error = run_locked(sys.argv[2], data, missing)
+        if not error and missing:
+            return dict(ok=True, error='', missing_rx=sorted(missing))
     except BlockingIOError:
         error = 'busy'
     except subprocess.TimeoutExpired:
