@@ -7,7 +7,6 @@ import stat
 import fcntl
 import glob
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -250,6 +249,20 @@ def check_veto():
         raise ValueError('collector fault, cooling or pending exchange')
 
 
+def image_profile(reference):
+    # Optional *external* release file from the independently checked FIT.
+    # Only the short build revision may differ from the known 25.12 image.
+    # Module, firmware, board, running kernel and autoload pins stay fixed.
+    raw = read_node(reference, 512)
+    rev = re.findall(rb"^DISTRIB_REVISION='(r2-g[0-9a-f]{7,40})'$", raw, re.M)
+    check(len(rev) == 1 and raw.count(rev[0]) == 2, 'bad reference revision')
+    known = raw.replace(rev[0], b'r2-g9d9b766')
+    check(hashlib.sha256(known).hexdigest() ==
+          'd2cd162271406ff6c527e47efc507126a000782b0d2ded3433db93ca43f7fefd',
+          'wrong reference image')
+    return hashlib.sha256(raw).hexdigest(), rev[0].decode('ascii')
+
+
 def boot_profile(challenge):
     check_veto()
     release=hashlib.sha256(read_node('/etc/openwrt_release')).hexdigest()
@@ -303,22 +316,78 @@ def measure():
     return parse(result.stdout)
 
 
+TRAFFIC = Path('/usr/share/traffic')
+LAB = Path(__file__).resolve().parent
+POLICY_SHA = '8d925411cdbd3b0b5c175f4cd65830583cfb6cd2d2fc73d8e6b5a4fb30376a4a'
+R54_SHA = '21fa2eb4e6c7d6f31093b72ea3d785deaa8c897dd95b93fd81bfddbd424bc751'
+R53_SHA = '8f6564b04b521828b7406384f48879654046a56571b0e091f232f823a199073a'
+
+
+def quiet_legacy():
+    # r53 has no participating lock. A process snapshot can veto this
+    # run but cannot serialize starts. Require a quiescent recovery lab.
+    for pid in os.listdir('/proc'):
+        if not pid.isdecimal():
+            continue
+        try:
+            with open('/proc/'+pid+'/cmdline', 'rb') as stream:
+                args = stream.read(4097)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        check(len(args) <= 4096 and not any(
+            arg.rsplit(b'/', 1)[-1] in (b'collector.sh', b'identity.py')
+            for arg in args.split(b'\0')), 'legacy collector not quiescent')
+
+
 def boot_gate():
-    # Use only the installed read-only Traffic policy. There is no
-    # automatic grant, including for the first boot of a clean board.
-    path = '/usr/share/traffic/cx0_boot.py'
-    for name in ('/usr/share/traffic', path):
-        info = os.lstat(name)
-        kind = stat.S_ISREG if name == path else stat.S_ISDIR
+    # Only the exact older r53 collector without an installed policy can
+    # use the identical policy delivered with this stand-alone tool.
+    # Never mask a damaged installed policy, even when a good copy exists.
+    def pin(path, directory=False):
+        info = os.lstat(path)
+        kind = stat.S_ISDIR if directory else stat.S_ISREG
         check(kind(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
               'unsafe boot policy')
-    spec = importlib.util.spec_from_file_location('cx0_boot', path)
-    module = importlib.util.module_from_spec(spec)
+        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+    installed = TRAFFIC/'cx0_boot.py'
+    collector = TRAFFIC/'identity.py'
+    parent = pin(TRAFFIC, True)
+    ident = pin(collector)
+    check(0 < ident[3] <= 131072, 'wrong collector size')
+    version = hashlib.sha256(collector.read_bytes()).hexdigest()
     try:
-        spec.loader.exec_module(module)
-    except (ImportError, SyntaxError) as error:
-        raise ValueError('unavailable boot policy') from error
-    return module.admission
+        os.lstat(installed)
+    except FileNotFoundError:
+        check(version == R53_SHA,
+              'policy missing on unknown Traffic version')
+        path = LAB/'cx0_boot.py'
+    else:
+        check(version == R54_SHA, 'mixed collector and installed policy')
+        path = installed
+    folder = pin(path.parent, True)
+    policy = pin(path)
+    check(0 < policy[3] <= 16384, 'wrong policy size')
+    source = path.read_bytes()
+    check(hashlib.sha256(source).hexdigest() == POLICY_SHA, 'boot policy mismatch')
+    # Execute only the pinned source already read. No import search, second
+    # file read, bytecode cache or persistent writes on a lab target.
+    scope = {'__name__': 'cx0_boot', '__file__': str(path)}
+    exec(compile(source, str(path), 'exec'), scope)
+
+    def admission():
+        check(pin(TRAFFIC, True) == parent and pin(collector) == ident and
+              pin(path.parent, True) == folder and pin(path) == policy,
+              'policy or package changed')
+        if path != installed:
+            try:
+                os.lstat(installed)
+            except FileNotFoundError:
+                quiet_legacy()
+            else:
+                raise ValueError('collector changed')
+        return scope['admission']()
+    return admission
 
 
 def capture(e):
@@ -393,9 +462,19 @@ if __name__=='__main__':
     c=sub.add_parser('capture')
     c.add_argument('--isolated-recovery-board',action='store_true',required=True)
     c.add_argument('challenge')
+    for cmd in (v, c):
+        cmd.add_argument('--reference-release', type=Path,
+                         help='independent /etc/openwrt_release copy extracted from the verified FIT')
     args=cli.parse_args()
     data={'challenge':args.challenge}
     try:
+        if args.reference_release:
+            ref = args.reference_release
+            check(ref.resolve() != Path('/etc/openwrt_release') and
+                  (not Path('/etc/openwrt_release').exists() or
+                   not os.path.samefile(ref, '/etc/openwrt_release')), 'use an independent image reference')
+            key, revision = image_profile(ref)
+            RELEASES[key] = revision
         if args.mode=='verify':
             data=parse(read_node(args.record,32768))
             print(json.dumps(verify(data,args.challenge)))

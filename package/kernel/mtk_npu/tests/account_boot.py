@@ -73,3 +73,84 @@ with tempfile.TemporaryDirectory() as tmp:
             Path(k).touch()
         lock()
     print('PASS both nonblocking collector locks, contention, inode changes and absence, symlinks, clean release')
+
+# Two independent git checkouts, or matching APK roots extracted without
+# root privileges. The VM suite separately checks installed ownership.
+policy = Path(v.LAB, 'cx0_boot.py').read_bytes()
+assert hashlib.sha256(policy).hexdigest() == v.POLICY_SHA
+if len(sys.argv) == 5:
+    for folder, expected in zip(map(Path, sys.argv[3:5]), (v.R53_SHA, v.R54_SHA)):
+        assert hashlib.sha256((folder/'identity.py').read_bytes()).hexdigest() == expected
+        installed = folder/'cx0_boot.py'
+        if expected == v.R53_SHA:
+            assert not installed.exists()
+        else:
+            assert installed.read_bytes() == policy
+    print('PASS legacy collector pin, current collector pin and exact companion policy')
+with tempfile.TemporaryDirectory() as work:
+    source = Path(work, 'traffic')
+    lab = Path(work, 'tool')
+    source.mkdir()
+    lab.mkdir()
+    collector = source/'identity.py'
+    old, new = b'old', b'new'
+    companion = lab/'cx0_boot.py'
+    installed = source/'cx0_boot.py'
+    collector.write_bytes(old)
+    companion.write_bytes(policy)
+    original = os.lstat
+
+    def ownership(path):
+        info = list(original(path))
+        info[4] = 0
+        return os.stat_result(info)
+
+    with patch.object(v, 'TRAFFIC', source), patch.object(v, 'LAB', lab), \
+            patch.object(v, 'quiet_legacy', side_effect=ValueError('active collector')) as active, \
+            patch.object(os, 'lstat', side_effect=ownership), \
+            patch.object(v, 'R53_SHA', hashlib.sha256(old).hexdigest()), \
+            patch.object(v, 'R54_SHA', hashlib.sha256(new).hexdigest()):
+        callback = v.boot_gate()
+        reject(callback)
+        assert active.call_count == 1
+        installed.write_bytes(policy)
+        reject(v.boot_gate)
+        reject(callback)
+        installed.unlink()
+        companion.chmod(0o666)
+        reject(v.boot_gate)
+        companion.chmod(0o644)
+        companion.write_bytes(b'raise AssertionError("not a trusted policy")')
+        reject(v.boot_gate)
+        companion.write_bytes(policy)
+        collector.write_bytes(new)
+        reject(v.boot_gate)
+        installed.symlink_to(companion)
+        reject(v.boot_gate)
+        installed.unlink()
+        installed.write_bytes(b'edited')
+        reject(v.boot_gate)
+        installed.write_bytes(policy)
+        callback = v.boot_gate()
+        installed.rename(source/'retired')
+        reject(callback)
+        collector.write_bytes(b'other')
+        reject(v.boot_gate)
+        assert active.call_count == 1
+    print('PASS no fallback on missing r54, wrong owner mode, mix, symlink, change or active legacy')
+
+with tempfile.TemporaryDirectory() as work:
+    ref = Path(work, 'release')
+    original = files['/etc/openwrt_release']
+    rev = b'r2-g48bfcf0'
+    fixture = original.replace(b'r2-gbf39ef5', rev)
+    ref.write_bytes(fixture)
+    key, name = v.image_profile(ref)
+    assert key == hashlib.sha256(fixture).hexdigest() and name == rev.decode()
+    assert key not in v.RELEASES
+    for bad in (fixture+b'\n', fixture.replace(b'25.12', b'24.10'),
+                fixture.replace(rev, b'r2-gxyz'), fixture.replace(rev, b'r2-g1234567', 1),
+                fixture.replace(b'filogic_a73', b'filogic'), fixture*3):
+        ref.write_bytes(bad)
+        reject(v.image_profile, ref)
+    print('PASS synthetic revision-only delta, six malformed image references rejected')
