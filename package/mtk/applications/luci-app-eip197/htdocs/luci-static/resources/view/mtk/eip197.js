@@ -50,6 +50,23 @@ function runtime(s, activity) {
 
 const div = (cls,children)=>E('div',{'class':cls},children);
 const count = v=>isCounter(v) ? BigInt(v).toLocaleString() : '—';
+
+// Dedicated TLS completions are system-wide. The faster rate RPC advances
+// sampled but carries no TLS counters, so only compare full status replies.
+function tlsCompletions(prev, now, prefix) {
+	if (!isTime(prev?.tlsSampled) || !isEpoch(now.epoch) || prev.epoch!==now.epoch ||
+	    !now.mode || prev.mode!==now.mode || now.state!=='ready' || prev.state!=='ready' ||
+	    now.sampled-prev.tlsSampled<500 || now.sampled-prev.tlsSampled>=10000 ||
+	    prev[prefix+'registered']!=='1' || now[prefix+'registered']!=='1') return '—';
+	const result=[];
+	for (const suffix of ['hw','cpu']) {
+		const a=prev[prefix+suffix], b=now[prefix+suffix];
+		if (!isCounter(a) || !isCounter(b) || BigInt(b)<BigInt(a)) return '—';
+		result.push((BigInt(b)-BigInt(a)).toLocaleString());
+	}
+	return result.join(' / ');
+}
+
 function rate(v) {
 	if (v == null) return '—';
 	if (v === 0) return '0 bps';
@@ -207,7 +224,7 @@ return view.extend({
 		};
 		const inspect = E('button',{type:'button','class':'ei-inspect'},'检查核心');
 		const inspected = E('small',{'class':'ei-inspected',role:'status'},'sing-box 核心');
-		const features = {tcp:'TCP 策略',ws:'WebSocket 接收',grpc:'gRPC Lite 接收'};
+		const features = {tcp:'TCP 收发',ws:'WebSocket 接收',grpc:'gRPC Lite 接收'};
 		const marks = {};
 		let coreRequest=0, lastCheck='';
 		function cancelCheck() {
@@ -240,8 +257,15 @@ return view.extend({
 				if (!['running','installed'].includes(r.source) || !Number.isInteger(r.total) ||
 					r.total<1 || r.total>4 || !Object.keys(features).every(k=>
 						Number.isInteger(r.hits?.[k]) && r.hits[k]>=0 && r.hits[k]<=r.total)) return;
+				const paired=r.hits.tcp_duplex;
+				if (paired!==undefined && (!Number.isInteger(paired) || paired<0 || paired>r.hits.tcp)) return;
 				for (const key of Object.keys(features)) {
-					const n=r.hits[key], mark=marks[key];
+					const n=key==='tcp'?paired:r.hits[key], mark=marks[key];
+					if (key==='tcp' && (n===undefined || (n===0 && r.hits.tcp===r.total))) {
+						mark.textContent=n===undefined?'未核实':'仅发送';
+						mark.className='ei-missing';
+						continue;
+					}
 					mark.textContent=n===r.total?'已检出':n===0?'未检出':('部分 '+n+'/'+r.total);
 					mark.className=n===r.total?'ei-found':'ei-missing';
 				}
@@ -292,7 +316,7 @@ return view.extend({
 			div('ei-card ei-features',[
 				div('ei-feature-intro',[
 					div('ei-row',[E('h3',{},'加速功能'),E('small',{},'PassWall'),info('ei-core','关于核心检查',
-						'检查 sing-box 构建标记，不代表实际硬件吞吐。')]),
+						'普通 TCP 收发要求同一核心具备发送和接收标记。实际硬件完成量见诊断详情。')]),
 					inspected
 				]),
 				div('ei-marks',Object.entries(features).map(([key,title])=>
@@ -301,10 +325,10 @@ return view.extend({
 			]),
 			E('details',{'class':'ei-card ei-details'},[
 				E('summary',{},[E('span',{},'诊断详情'),E('small',{},'TLS · 硬件 · 驱动')]),
-				E('p',{'class':'ei-explain'},'0 表示实际读数为零，— 表示缺测。计数为累计值，接口注册不代表有流量。自动回退已计入软件成功，专用 TLS 和硬件请求不能相加。策略只影响新建连接，页面无法确认某条连接实际使用的路径。'),
+				E('p',{'class':'ei-explain'},'0 表示实际读数为零，— 表示缺测。专用 TLS 增量为全机相邻两次状态采样间完成的记录数，其余计数为累计值。接口注册不代表有流量。自动回退已计入软件成功，专用 TLS 和硬件请求不能相加。页面无法确认某条连接实际使用的路径。'),
 				div('ei-diagnostics',[
-					metrics('TLS 1.3 · 专用 TX',[['系统 kTLS 会话累计 · TX / RX','sessions'],['TX 接口注册','tls_registered'],['硬件完成记录','tls_hw'],['硬件字节','tls_bytes'],['软件完成记录','tls_cpu'],['队列繁忙次数','tls_busy']]),
-					metrics('TLS 1.3 · 专用 RX（下载）',[['RX 接口注册','tls_rx_registered'],['硬件完成记录','tls_rx_hw'],['硬件解密字节','tls_rx_bytes'],['软件完成记录','tls_rx_cpu'],['队列繁忙次数','tls_rx_busy'],['同步调用次数','tls_rx_inline'],['认证失败','tls_rx_bad']]),
+					metrics('TLS 1.3 · 专用 TX（上传）',[['系统 kTLS 会话累计 · TX / RX','sessions'],['TX 接口注册','tls_registered'],['全机增量 · 硬件 / 软件','tlsDelta'],['硬件完成记录','tls_hw'],['硬件字节','tls_bytes'],['软件完成记录','tls_cpu'],['队列繁忙次数','tls_busy']]),
+					metrics('TLS 1.3 · 专用 RX（下载）',[['RX 接口注册','tls_rx_registered'],['全机增量 · 硬件 / 软件','tlsRxDelta'],['硬件完成记录','tls_rx_hw'],['硬件解密字节','tls_rx_bytes'],['软件完成记录','tls_rx_cpu'],['队列繁忙次数','tls_rx_busy'],['同步调用次数','tls_rx_inline'],['认证失败','tls_rx_bad']]),
 					metrics('队列诊断',[['DMA 超时','dma_timeouts'],['隔离次数','quarantines'],['RX 队列满','rx_queue_full']]),
 					metrics('硬件请求 · Lookaside',[['有效载荷 · 字节','bytes'],['加密成功','enc'],['解密成功','dec'],['处理中 / 排队','pending'],['队列拒绝','rejected'],['认证失败','bad'],['引擎故障','faults']]),
 					metrics('受管回退与驱动',[['软件成功（含回退）','software'],['其中自动回退 · 累计','fallback'],['软件认证失败','cpu_bad'],['软件错误','cpu_errors'],['专用环 1','health'],['AF_ALG 模块','af'],['IPsec SA · 有效 / 待更新','sa']])
@@ -494,6 +518,9 @@ return view.extend({
 			const savedMode=known(modeLabels,saved?.mode)?modeLabels[saved.mode]:'—';
 			const savedPolicy=known(txLabels,saved?.tx_mode)?txLabels[saved.tx_mode]:'—';
 			fullStart=rateStart=Math.min(start,performance.now()-(s.sample_age_ms||0));
+			cells.tlsDelta.textContent=tlsCompletions(current,s,'tls_');
+			cells.tlsRxDelta.textContent=tlsCompletions(current,s,'tls_rx_');
+			s.tlsSampled=s.sampled;
 			current=s;
 			if (!txSelected) txMode.value=s.tx_mode||'';
 			cells.policy.textContent=s.policy_valid===true && s.tx_mode?'策略文件 · '+txLabels[s.tx_mode]:
@@ -554,7 +581,7 @@ return view.extend({
 				const result=await setTx(txMode.value);
 				if(!result.ok) throw new Error(messages[result.error]||'加速策略切换失败');
 				if (Array.isArray(result.missing_rx)) {
-					const names=['ws','grpc'].filter(k=>result.missing_rx.includes(k)).map(k=>k==='ws'?'WS':'gRPC Lite');
+					const names=['tcp','ws','grpc'].filter(k=>result.missing_rx.includes(k)).map(k=>({tcp:'TCP',ws:'WS',grpc:'gRPC Lite'})[k]);
 					if (names.length) ui.addNotification(null,E('p',{},'策略已应用。部分核心缺少 '+names.join('、')+' 接收标记，请核对 sing-box 版本。'),'warning');
 				}
 				txSelected=false;
@@ -591,6 +618,8 @@ return view.extend({
 			reading=false;
 			if (document.hidden) {
 				cancelCheck();
+				if (current) current.tlsSampled=null;
+				cells.tlsDelta.textContent=cells.tlsRxDelta.textContent='—';
 				clearTimeout(warm);
 				return;
 			}

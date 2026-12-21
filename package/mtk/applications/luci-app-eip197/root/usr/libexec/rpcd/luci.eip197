@@ -310,7 +310,7 @@ def clear_guard():
 
 # Static markers describe the selected executable, never live offload.
 CORE_TX = (POLICY.encode(), b'Trojan kTLS TX active')
-CORE_RX = {b'MTK-WS-RX/2': 'ws', b'MTK-GRPCLite-RX/1': 'grpc'}
+CORE_RX = {b'Trojan kTLS RX active': 'tcp', b'MTK-WS-RX/2': 'ws', b'MTK-GRPCLite-RX/1': 'grpc'}
 CORE_LIMIT = 192 << 20
 
 
@@ -395,15 +395,21 @@ def check_core():
                 return dict(ok=False, error='absent')
             if len(images) > 4 or sum(k[2] for k in images) > CORE_LIMIT:
                 raise OverflowError
-            hits = dict(tcp=0, ws=0, grpc=0)
+            # Keep r19's tcp (policy + TX) for older pages. A TX marker in
+            # one executable and RX in another must never make a pair.
+            hits = dict(tcp=0, tcp_duplex=0, ws=0, grpc=0)
             for identity, path in images.items():
                 with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
                     if core_identity(os.fstat(f.fileno())) != identity:
                         return dict(ok=False, error='changed')
                     absent = missing_markers(f, identity[2], CORE_RX, deadline)
-                    hits['tcp'] += not any(m in absent for m in CORE_TX)
+                    tx_ok = not any(m in absent for m in CORE_TX)
+                    hits['tcp'] += tx_ok
                     for marker, key in CORE_RX.items():
-                        hits[key] += marker not in absent
+                        if key == 'tcp':
+                            hits['tcp_duplex'] += tx_ok and marker not in absent
+                        else:
+                            hits[key] += marker not in absent
             current, after = core_images()
             if source != current or images.keys() != after.keys():
                 return dict(ok=False, error='changed')
