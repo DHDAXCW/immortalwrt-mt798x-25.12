@@ -142,9 +142,46 @@ nvme_read_state() {
 	esac
 }
 
+# Pin the internal volume seen by mount_root before the external pivot.
+# A UBIFS mount has an anonymous major:minor, not the UBI character dev.
+# Never guess between volumes or fall through from an invalid FIT disk.
+nvme_backing() {
+	local path name node= id=
+	if [ -b /dev/fitrw ]; then
+		node=/dev/fitrw
+		read -r id < /sys/class/block/fitrw/dev || return 1
+	else
+		for path in /sys/class/ubi/ubi*_*/name; do
+			read -r name < "$path" || return 1
+			[ "$name" = rootfs_data ] || continue
+			[ -z "$node" ] || return 1
+			path=${path%/name}
+			node=/dev/${path##*/}
+			[ -c "$node" ] && read -r id < "$path/dev" || return 1
+		done
+	fi
+	[ -n "$node" ] && [ -n "$id" ] && echo "$node $id"
+}
+
+nvme_volume() {
+	local dev="$1" id="$2" point="$3"
+	awk -v dev="$dev" -v id="$id" -v point="$point" '
+	$(NF-2) == "ubifs" {seen[$3]++}
+	$5 == point {
+		n++
+		fs = $3
+		ok = $4 == "/" && $6 ~ /^rw(,|$)/ && $NF ~ /^rw(,|$)/
+		if (dev == "/dev/fitrw")
+			ok = ok && fs == id && $(NF-2) ~ /^(ext4|f2fs)$/
+		else
+			ok = ok && $(NF-1) == dev && $(NF-2) == "ubifs" && dev ~ /^\/dev\/ubi[0-9]+_[0-9]+$/
+	}
+	END {exit !(n == 1 && ok && seen[fs] <= 1)}' /proc/self/mountinfo
+}
+
 nvme_select() (
 	set -o pipefail
-	local dev="$1" uuid="$2" target="$3" state
+	local dev="$1" uuid="$2" target="$3" state backing
 	local disk=/tmp/extroot/disk identity active slot digest actual trial
 	[ "$(cat /tmp/sysinfo/board_name)" = bananapi,bpi-r4 ] &&
 		[ "$target" = /tmp/extroot/mnt ] && [ -b "$dev" ] &&
@@ -153,7 +190,7 @@ nvme_select() (
 
 	# Never consume an old tree on the discovery pass or first boot.
 	# S95done marks rootfs_data ready after the internal boot succeeds.
-	grep -q '^/dev/fitrw /tmp/overlay ' /proc/mounts &&
+	backing=$(nvme_backing) && nvme_volume "${backing% *}" "${backing##* }" /tmp/overlay &&
 		[ "$(readlink /tmp/overlay/.fs_state)" = 2 ] &&
 		[ ! -e /tmp/mtk-pending ] && [ ! -e /tmp/mtk-cleanup ] && [ ! -e /tmp/mtk-restore-failed ] &&
 		[ ! -e /tmp/sysupgrade.tar ] && [ ! -e /tmp/overlay/sysupgrade.tgz ] &&
@@ -203,7 +240,8 @@ nvme_select() (
 		mv "$state.pending" "$state" && sync || return 1
 	fi
 	# Publish only a candidate. mount_root promotes it after the actual pivot.
-	cat "/sys/class/block/${dev##*/}/dev" > /tmp/nvme-device &&
+	echo "$backing" > /tmp/nvme-backing &&
+		cat "/sys/class/block/${dev##*/}/dev" > /tmp/nvme-device &&
 		cp "$trial" /tmp/nvme-candidate || return 1
 	nvme_log "verified $dev/$slot for kernel $(uname -r)"
 )

@@ -248,7 +248,7 @@ r4_persistent() {
 	if [ "$1" = ubifs ]; then
 		[ ! -b /dev/fitrw ] || return 1
 	else
-		read -r id < /sys/class/block/fitrw/dev && [ -n "$id" ] || return 1
+		[ -b /dev/fitrw ] && read -r id < /sys/class/block/fitrw/dev && [ -n "$id" ] || return 1
 	fi
 	awk -v id="$id" -v fs="$1" '
 	$5 == "/overlay" {
@@ -274,12 +274,14 @@ r4_persistent() {
 
 r4_root() {
 	local active slot id
-	if r4_persistent; then
+	if r4_persistent || r4_persistent ubifs; then
 		# A failed external pivot must not acknowledge the disk trial.
-		rm -f /tmp/nvme-candidate /tmp/nvme-trial /tmp/nvme-device
+		rm -f /tmp/nvme-candidate /tmp/nvme-trial /tmp/nvme-device /tmp/nvme-backing
 		return $?
 	fi
 	[ ! -e /tmp/mtk-pending ] && [ -s /tmp/nvme-device ] &&
+		[ -s /tmp/nvme-backing ] &&
+		( . /lib/upgrade/nvme.sh && nvme_backing ) | cmp -s - /tmp/nvme-backing &&
 		read -r id < /tmp/nvme-device && [ -n "$id" ] &&
 		read -r active slot < /.nvme-trial || return 1
 	echo "$slot" | grep -Eq '^\.(nvme|r4)-root\.[A-Za-z0-9]{6}$' || return 1
@@ -312,9 +314,7 @@ r4_config_ready() {
 	[ ! -e /tmp/mtk-nvme-reboot ] || return 1
 	[ -f /tmp/mtk-boot-ready ] && [ -f /tmp/mtk-preinit-ok ] &&
 		r4_upgrade_idle || return 1
-	if [ ! -b /dev/fitrw ]; then
-		r4_persistent ubifs || return 1
-	elif ! r4_persistent; then
+	if ! r4_persistent && ! r4_persistent ubifs; then
 		[ "$1" = export ] && [ ! -e /tmp/nvme-trial ] && [ ! -e /.nvme-trial ] &&
 			read -r dev < /tmp/nvme-device && [ -n "$dev" ] || return 1
 		awk -v dev="$dev" '$5 == "/" {
@@ -355,6 +355,16 @@ r4_restore() (
 	sync && echo "$digest" > /tmp/mtk-restored
 )
 
+r4_mount_done() {
+	# On NAND, generic mount_root done writes .fs_state into the external
+	# tree. Only skip it for a verified pivot from an already ready UBI.
+	if [ ! -b /dev/fitrw ] && [ -f /tmp/nvme-trial ]; then
+		r4_root
+	else
+		mount_root done
+	fi
+}
+
 r4_done() {
 	# Only for the S95done error message. Never use a stage as a receipt.
 	R4_DONE_STAGE=preinit-failure
@@ -362,7 +372,8 @@ r4_done() {
 	R4_DONE_STAGE=preinit-receipt
 	[ -f /tmp/mtk-preinit-ok ] || return 1
 	R4_DONE_STAGE=persistent-root
-	if [ -b /dev/fitrw ] || [ -e /tmp/nvme-trial ] || [ -e /tmp/mtk-pending ]; then
+	if [ -b /dev/fitrw ] || [ -e /tmp/nvme-trial ] || [ -e /tmp/nvme-device ] ||
+	   [ -e /tmp/nvme-candidate ] || [ -e /tmp/mtk-pending ]; then
 		# Retry only the initial internal mount observation. Never replay
 		# a trial, the filesystem commit or journal retirement.
 		r4_root || {
@@ -391,13 +402,13 @@ r4_done() {
 		r4_journal idle || return 1
 	fi
 	R4_DONE_STAGE=mount-root-done
-	sync && mount_root done && sync || {
+	sync && r4_mount_done && sync || {
 		# An old .fs_state=2 cannot override a failed commit this boot.
 		touch /tmp/mtk-restore-failed || rm -f /tmp/mtk-preinit-ok
 		return 1
 	}
 	R4_DONE_STAGE=committed-root
-	if [ -b /dev/fitrw ]; then
+	if [ -b /dev/fitrw ] || [ -e /tmp/nvme-trial ]; then
 		r4_root && { [ -f /tmp/nvme-trial ] || [ "$(readlink /overlay/.fs_state)" = 2 ]; } || return 1
 	else
 		r4_persistent ubifs && [ "$(readlink /overlay/.fs_state)" = 2 ] || return 1

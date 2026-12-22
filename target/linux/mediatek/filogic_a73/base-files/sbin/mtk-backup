@@ -88,7 +88,7 @@ restore_ready() (
 	' /proc/self/mountinfo files ||
 		die "备份中的文件或目录有独立挂载，无法确认持久写入。"
 	if [ -n "$external" ]; then
-		[ -s /tmp/nvme-device ] && [ -b /dev/fitrw ] &&
+		[ -s /tmp/nvme-device ] && [ -s /tmp/nvme-backing ] &&
 			! r4_persistent && r4_config_ready export ||
 			die "NVMe 根尚未确认，请完成启动或重启后再恢复。"
 		exit 0
@@ -157,25 +157,37 @@ nvme_space() {
 }
 
 restore_nvme() {
-	local dev id uuid identity active slot state fitid rc
+	local dev id uuid identity active slot state backing internal rc
 	. /lib/upgrade/mtk_restore.sh
 	[ ! -e /tmp/nvme-candidate ] &&
-		[ ! -e /tmp/mtk-restored ] && r4_unmounted ||
+		[ ! -e /tmp/mtk-restored ] && backing=$(nvme_backing) &&
+		[ "$backing" = "$(cat /tmp/nvme-backing)" ] ||
+		die "内置配置卷与启动时不一致。"
+	internal=${backing% *}
+	# nvme_volume checks duplicate UBIFS superblocks after mounting, so
+	# named aliases are covered without blocking unrelated UBI volumes.
+	[ "$internal" != /dev/fitrw ] || r4_unmounted ||
 		die "NVMe 根未确认或内置配置卷正在使用，未执行恢复。"
 	dev=$(awk '$5=="/" {print $(NF-1)}' /proc/self/mountinfo)
 	read -r id < /tmp/nvme-device &&
-		[ "$(cat "/sys/class/block/${dev##*/}/dev")" = "$id" ] &&
-		read -r fitid < /sys/class/block/fitrw/dev || die "无法确认当前根设备。"
+		[ "$(cat "/sys/class/block/${dev##*/}/dev")" = "$id" ] || die "无法确认当前根设备。"
 	uuid=$(block info "$dev" | sed -n 's|^/dev/nvme[0-9]*n[0-9]*p[0-9]*: UUID="\([0-9a-fA-F-]*\)".*|\1|p')
 	[ "${#uuid}" = 36 ] && identity=$(nvme_id /rom) || die "无法识别 NVMe 根。"
 
-	mkdir fit disk source view && mount -o rw,noatime /dev/fitrw fit &&
+	mkdir fit disk source view && {
+		if [ "$internal" = /dev/fitrw ]; then
+			mount -o rw,noatime "$internal" fit
+		else
+			mount -t ubifs -o rw,noatime "$internal" fit
+		fi
+	} &&
 		mount -t ext4 -o rw,noatime "$dev" disk && mount --bind / source ||
 		die "无法挂载恢复所需的配置卷。"
-	awk -v a="$work/fit" -v b="$work/disk" -v f="$fitid" -v d="$id" '
-		$5==a && $3==f && $4=="/" && $6~/^rw,/ && $(NF-2)~/^(ext4|f2fs)$/ {fit++}
+	nvme_volume "$internal" "${backing##* }" "$work/fit" ||
+		die "内置配置卷未独占挂载或不可写。"
+	awk -v b="$work/disk" -v d="$id" '
 		$5==b && $3==d && $4=="/" && $6~/^rw,/ && $(NF-2)=="ext4" {disk++}
-		END {exit !(fit==1 && disk==1)}' /proc/self/mountinfo &&
+		END {exit !(disk==1)}' /proc/self/mountinfo &&
 		[ "$(readlink fit/.fs_state)" = 2 ] && [ -d fit/upper ] && [ ! -L fit/upper ] &&
 		[ ! -e fit/sysupgrade.tgz ] && [ ! -e fit/upper/sysupgrade.tgz ] &&
 		state=$(nvme_state_path fit) && nvme_read_state "$state" fit &&
@@ -206,7 +218,7 @@ restore_nvme() {
 	[ "$(nvme_id "$dest")" = "$identity" ] || die "备份与当前 NVMe 启动文件不兼容。"
 	umount view || die "内置配置卷仍在使用。"
 	view=
-	restore_ready && [ "$state" = "$(nvme_state_path fit)" ] &&
+	restore_ready && [ "$backing" = "$(nvme_backing)" ] && [ "$state" = "$(nvme_state_path fit)" ] &&
 		nvme_read_state "$state" fit && [ "$active" = "$uuid-${identity%% *}" ] &&
 		[ "disk/$slot" -ef / ] && [ ! -e "disk/$slot/.nvme-trial" ] ||
 		die "恢复期间根目录状态已变化，未切换系统。"
@@ -223,7 +235,7 @@ restore_nvme() {
 		*) die "未确认配置提交，请重启后核对，勿重复恢复。" ;;
 	esac
 	# The exchange put the obsolete internal upper in the private stage.
-	# The old NVMe slot itself is retained untouched.
+	# Only a confirmed boot of the replacement may retire the old NVMe slot.
 	rm -rf "$stage" || echo "内置临时目录未清理。" >&2
 	echo "内置和 NVMe 配置均已写入，重启后按备份中的挂载设置生效。" >&2
 }
@@ -331,7 +343,7 @@ fi
 
 if [ "$op" = preview ]; then
 	[ ! -s /tmp/nvme-device ] ||
-		echo "将在内置存储和 NVMe 上分别准备配置副本，保留原 NVMe 根。需要额外空间，重启后按备份中的挂载设置生效。" >&2
+		echo "将在内置存储和 NVMe 上分别准备配置副本，需要额外空间。重启后按备份中的挂载设置生效，仅在新 NVMe 根启动成功后清理本次替换的旧根。" >&2
 	cat files
 	exit $?
 fi
@@ -351,7 +363,7 @@ refresh=0
 state=$(nvme_state_path /overlay) || die "NVMe 根状态未确认，已停止恢复"
 previous=/overlay/.nvme-root.previous
 if [ -f "$state" ]; then
-	grep -q '^/dev/fitrw /overlay ' /proc/mounts || die "无法确认内置配置分区"
+	backing=$(nvme_backing) && nvme_volume "${backing% *}" "${backing##* }" /overlay || die "无法确认内置配置分区"
 	[ ! -L "$previous" ] && { [ ! -e "$previous" ] || [ -f "$previous" ]; } ||
 		die "NVMe 根状态未确认，已停止恢复"
 	refresh=1
