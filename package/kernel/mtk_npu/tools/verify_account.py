@@ -419,6 +419,7 @@ TRAFFIC = Path('/usr/share/traffic')
 LAB = Path(__file__).resolve().parent
 POLICY_SHA = '03047e0f8ab80e78f6bc78088b74492d6bc2da49f3f71264d02542c897b16214'
 PREVIOUS_POLICY_SHA = '8d925411cdbd3b0b5c175f4cd65830583cfb6cd2d2fc73d8e6b5a4fb30376a4a'
+V201_R1_SHA = 'a2e3a371e3b3ff68bfb4453468fb135e8eaf0d529772bbe285bef771304e9edb'
 R64_SHA = '139c6088058c993845983ba0d588d0bd24afb579ad301409b4c399674b454e29'
 R61_SHA = 'a52a850d8891bce8007b3af7cf9de9b4b70e158fc7134cb8786f97815d1fe503'
 R54_SHA = '21fa2eb4e6c7d6f31093b72ea3d785deaa8c897dd95b93fd81bfddbd424bc751'
@@ -465,9 +466,9 @@ def boot_gate():
               'policy missing on unknown Traffic version')
         path = LAB/'cx0_boot.py'
     else:
-        check(version in (R54_SHA, R61_SHA, R64_SHA), 'mixed collector and installed policy')
+        check(version in (R54_SHA, R61_SHA, R64_SHA, V201_R1_SHA), 'mixed collector and installed policy')
         path = installed
-        if version != R64_SHA:
+        if version in (R54_SHA, R61_SHA):
             info = pin(installed)
             check(0 < info[3] <= 16384, 'wrong policy size')
             if hashlib.sha256(installed.read_bytes()).hexdigest() == PREVIOUS_POLICY_SHA:

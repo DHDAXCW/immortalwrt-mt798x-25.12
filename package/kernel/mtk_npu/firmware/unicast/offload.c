@@ -13,24 +13,37 @@ struct counters {
 };
 _Static_assert(__builtin_offsetof(struct counters, flow) == 60, "stats ABI");
 
-/* START can clear before BUSY. Wait for both, then check AXI responses
- * before acknowledging. Do not clear or retry an in-flight job on timeout. */
-static u32 transfer(u32 ch, u32 src, u32 dst, u32 beats, u32 id, u32 owner)
+/* The exclusive image owns one fixed channel per core. These checks
+ * can veto a stale job but cannot acquire a shared firmware channel. */
+static inline u32 channel_status(u32 ch, u32 id, u32 owner)
 {
-	u32 start;
-
 	if (!session_matches(id, owner))
 		return STALE;
 	if (!hp_idle(ch))
 		return HP_STUCK;
 	if (hp_error(ch) || rd(ch + HP_CTRL) != HP_CTRL_VAL)
 		return HP_ERROR;
+	if (!hp_idle(ch))
+		return HP_STUCK;
+	return session_matches(id, owner) ? 0 : STALE;
+}
+
+/* START can clear before BUSY. Wait for both, then check AXI responses
+ * before acknowledging. Do not clear or retry an in-flight job on timeout. */
+static u32 transfer(u32 ch, u32 src, u32 dst, u32 beats, u32 id, u32 owner)
+{
+	u32 start, ret = channel_status(ch, id, owner);
+
+	if (ret)
+		return ret;
 	wr(ch + HP_SRC, src);
 	wr(ch + HP_DST, dst);
 	wr(ch + HP_NUM, beats);
 	memw();
-	if (!session_matches(id, owner))
-		return STALE;
+	/* A timeout, reset or channel fault can intervene during setup. */
+	ret = channel_status(ch, id, owner);
+	if (ret)
+		return ret;
 	wr(ch + HP_START, HP_GO);
 	memw();
 	start = ccount();
@@ -38,10 +51,9 @@ static u32 transfer(u32 ch, u32 src, u32 dst, u32 beats, u32 id, u32 owner)
 		if (ccount() - start > HP_WAIT)
 			return HP_STUCK;
 	memw();
-	if (!session_matches(id, owner))
-		return STALE;
-	if (hp_error(ch))
-		return HP_ERROR;
+	ret = channel_status(ch, id, owner);
+	if (ret)
+		return ret;
 	wr(ch + HP_CLRIRQ, 1);
 	memw();
 	return 0;
@@ -221,7 +233,7 @@ void tops_main(void)
 	mode = rd(GO);
 	if ((mode != ABI && mode != SHADOW_ABI) || !session_matches(id, 0) ||
 	    !valid_chunks(rd(CHUNK(0)), rd(CHUNK(1))) ||
-	    !hp_idle(ch) || hp_error(ch))
+	    !hp_idle(ch) || hp_error(ch) || !session_matches(id, 0))
 		s.fault = START_ERROR;
 	else {
 		wr(ch + HP_CTRL, HP_CTRL_VAL);
