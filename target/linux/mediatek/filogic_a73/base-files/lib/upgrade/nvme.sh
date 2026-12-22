@@ -108,15 +108,20 @@ nvme_clone() (
 	# Extract into a fresh directory. A failed or interrupted copy never
 	# modifies an earlier root or any files at the top of the partition.
 	# Raw overlay uppers also need trusted.overlay.* attributes.
-	if [ "$3" = upper ]; then
-		set -- '--xattrs-include=*'
+	local attrs=
+	[ "$3" != upper ] || attrs='--xattrs-include=*'
+	# Files from the checked archive go straight into the new tree, not
+	# through an intermediate write of their previous contents. Use the
+	# exact same literal, anchored names for copying and verification.
+	if [ -n "$4" ]; then
+		set -- --anchored --no-wildcards -X "$4"
 	else
 		set --
 	fi
-	tar --numeric-owner --one-file-system --xattrs --acls -C "$source" -cf - . |
-		tar --numeric-owner --xattrs "$@" --acls -C "$dest" -xpf - || return 1
+	tar --numeric-owner --one-file-system --xattrs --acls "$@" -C "$source" -cf - . |
+		tar --numeric-owner --xattrs ${attrs:+"$attrs"} --acls -C "$dest" -xpf - || return 1
 	sync || return 1
-	before=$(tar --numeric-owner --one-file-system --format=gnu --sort=name -C "$source" -cf - . | sha256sum) &&
+	before=$(tar --numeric-owner --one-file-system --format=gnu --sort=name "$@" -C "$source" -cf - . | sha256sum) &&
 		after=$(tar --numeric-owner --one-file-system --format=gnu --sort=name -C "$dest" -cf - . | sha256sum) &&
 		[ "$before" = "$after" ] || return 1
 )

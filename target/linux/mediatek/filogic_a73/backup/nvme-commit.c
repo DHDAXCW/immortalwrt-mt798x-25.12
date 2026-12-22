@@ -48,7 +48,7 @@ static int slot_name(const char *s)
 		strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == 6;
 }
 
-static int mark(int newfd, const struct stat *root, const struct stat *next,
+static int mark(int oldfd, int newfd, const struct stat *root, const struct stat *next,
 		const char *key, const char *from, const char *to, const char *config)
 {
 	struct ticket t = { .from = root->st_ino, .to = next->st_ino };
@@ -61,7 +61,7 @@ static int mark(int newfd, const struct stat *root, const struct stat *next,
 	strcpy(t.config, config);
 	strcpy(t.old, from);
 	strcpy(t.next, to);
-	if (setxattr("/", REPLACED, &t, sizeof(t), 0))
+	if (fsetxattr(oldfd, REPLACED, &t, sizeof(t), 0))
 		return -1;
 	return fsetxattr(newfd, RETIRE, &t, sizeof(t), XATTR_CREATE);
 }
@@ -220,45 +220,60 @@ int main(int argc, char **argv)
 	/* Run in the private staging directory on the internal volume. */
 	struct stat old, next, root, candidate;
 	char pair[256], final[160];
-	int disk, fit, len;
+	int disk, fit, len, same_disk, same_fit;
 
 	if (argc == 3 && !strcmp(argv[1], "pending"))
 		return pending(argv[2]);
 	if (argc == 6 && !strcmp(argv[1], "retire"))
 		return retire(argv[2], argv[3], argv[4], argv[5]);
-	if (argc != 7 || (strcmp(argv[1], "../.nvme-root") &&
-	    strcmp(argv[1], "../.r4-nvme-root")))
+	if (argc != 8 || (strcmp(argv[1], "../.nvme-root") &&
+	    strcmp(argv[1], "../.r4-nvme-root")) ||
+	    !slot_name(argv[3]) || !slot_name(argv[4]) ||
+	    strlen(argv[2]) != 101 || strlen(argv[6]) != 64 ||
+	    (strcmp(argv[7], "0") && strcmp(argv[7], "1")))
 		return 1;
+	same_disk = !strcmp(argv[3], argv[4]);
+	same_fit = !strcmp(argv[7], "1");
 
 	fit = open("..", DIR_FLAGS);
 	disk = open(argv[5], DIR_FLAGS);
 	if (fit < 0 || disk < 0 || stat("/", &root) || fstat(disk, &candidate) ||
-	    candidate.st_dev != root.st_dev || candidate.st_ino == root.st_ino ||
-	    lstat("../upper", &old) || lstat("upper", &next) ||
-	    !S_ISDIR(old.st_mode) || !S_ISDIR(next.st_mode) ||
-	    old.st_dev != next.st_dev || old.st_ino == next.st_ino)
-		return 1;
-
-	/* After a reset on either side of the exchange, preinit resolves the
-	 * slot using the inode of the actual upper, never a timestamp. */
-	len = snprintf(pair, sizeof(pair), "%s %s %ju %s %ju", argv[2], argv[3],
-		       (uintmax_t)old.st_ino, argv[4], (uintmax_t)next.st_ino);
-	if (len < 0 || (size_t)len >= sizeof(pair))
+	    candidate.st_dev != root.st_dev || (candidate.st_ino == root.st_ino) != same_disk ||
+	    lstat("../upper", &old) || !S_ISDIR(old.st_mode) ||
+	    (!same_fit && (lstat("upper", &next) || !S_ISDIR(next.st_mode) ||
+	                   old.st_dev != next.st_dev || old.st_ino == next.st_ino)))
 		return 1;
 	len = snprintf(final, sizeof(final), "%s %s", argv[2], argv[4]);
-	if (len < 0 || (size_t)len >= sizeof(final))
+	if (len < 0 || (size_t)len >= sizeof(final) || record("final", final))
 		return 1;
-	/* Failure to arm cleanup must not prevent a safe restore. */
-	if (mark(disk, &root, &candidate, argv[2], argv[3], argv[4], argv[6]))
+
+	/* Only arm retirement when the live slot is being replaced. */
+	if (!same_disk && mark(open("/", DIR_FLAGS), disk, &root, &candidate, argv[2], argv[3], argv[4], argv[6]))
 		fprintf(stderr, "BPI-R4: cannot mark replacement, retaining previous NVMe root\n");
-	if (record("pair", pair) || record("final", final) ||
-	    syncfs(disk) || syncfs(fit) || rename("pair", argv[1]) || syncfs(fit))
+	if (syncfs(disk) || syncfs(fit))
 		return 1;
+	if (same_fit || same_disk) {
+		/* Single-volume change. Normalize a previous pair before
+		 * exchanging an upper, even if the slot itself is unchanged. */
+		if (rename("final", argv[1]))
+			return 1;
+		if (syncfs(fit))
+			return same_fit ? 2 : 1;
+		if (same_fit)
+			return 0;
+	} else {
+		/* Resolve a reset on either side of the exchange by inode. */
+		len = snprintf(pair, sizeof(pair), "%s %s %ju %s %ju", argv[2], argv[3],
+			       (uintmax_t)old.st_ino, argv[4], (uintmax_t)next.st_ino);
+		if (len < 0 || (size_t)len >= sizeof(pair) || record("pair", pair) ||
+		    syncfs(fit) || rename("pair", argv[1]) || syncfs(fit))
+			return 1;
+	}
 
 	/* No non-atomic fallback, including on unsupported filesystems. */
 	if (syscall(SYS_renameat2, AT_FDCWD, "upper", fit, "upper", RENAME_EXCHANGE))
 		return 1;
-	if (syncfs(fit) || rename("final", argv[1]) || syncfs(fit))
+	if (syncfs(fit) || (!same_disk && (rename("final", argv[1]) || syncfs(fit))))
 		return 2;
 	return 0;
 }

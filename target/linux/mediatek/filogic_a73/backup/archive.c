@@ -181,8 +181,58 @@ out:
 	return rc;
 }
 
+/* On the live overlay even extracting an identical lower file copies it up.
+ * Compare regular files only. Links, shared inodes and uncertain metadata
+ * go through the normal restore. The whole post-image is still verified. */
+static int identical(int a, int b)
+{
+	struct stat src, dst;
+	unsigned char buf[sizeof(in)];
+	ssize_t n;
+
+	if (a < 0 || b < 0 || fstat(a, &src) || fstat(b, &dst) ||
+	    !S_ISREG(src.st_mode) || src.st_mode != dst.st_mode ||
+	    dst.st_nlink != 1 || src.st_uid != dst.st_uid || src.st_gid != dst.st_gid ||
+	    src.st_mtime != dst.st_mtime || src.st_size != dst.st_size)
+		return 0;
+	while ((n = read(a, in, sizeof(in))) > 0)
+		if (read(b, buf, n) != n || memcmp(in, buf, n))
+			return 0;
+	return !n && read(b, buf, 1) == 0;
+}
+
+static int changed(const char *root)
+{
+	char name[PATH_MAX + 1];
+	int src = open("data", O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
+	int dst = open(root, O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
+	int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+
+	if (src < 0 || dst < 0)
+		return 1;
+	while (fgets(name, sizeof(name), stdin)) {
+		size_t len = strlen(name);
+		if (!len || name[len - 1] != '\n')
+			return 1;
+		name[len - 1] = 0;
+		if (!safe(name))
+			return 1;
+		int a = openat(src, name, flags), b = openat(dst, name, flags);
+		int same = identical(a, b);
+		if (a >= 0)
+			close(a);
+		if (b >= 0)
+			close(b);
+		if (!same && puts(name) < 0)
+			return 1;
+	}
+	return !feof(stdin) || ferror(stdin) || fflush(stdout);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 3 && !strcmp(argv[1], "--changed"))
+		return changed(argv[2]);
 	if (argc == 4 && !strcmp(argv[1], "--publish"))
 		return publish(argv[2], argv[3]);
 	int local = argc == 2 && !strcmp(argv[1], "--local");
