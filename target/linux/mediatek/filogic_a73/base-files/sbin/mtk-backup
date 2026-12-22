@@ -416,6 +416,9 @@ if [ -s changed ]; then
 fi
 tar -C / -df ready && nvme_check_running && sync && restore_ready ||
 	die "写入或回读校验失败"
+# An internal import supersedes a still outstanding keep upgrade.
+# A later migration must not retire the source on an obsolete receipt.
+rm -f /overlay/.nvme-keep || die "无法撤销上次 NVMe 迁移记录"
 if [ "$refresh" = 1 ]; then
 	# Invalidate the old selection only after verification. The existing
 	# boot path copies into a fresh slot or stays on internal storage.

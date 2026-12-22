@@ -66,6 +66,48 @@ static int mark(int oldfd, int newfd, const struct stat *root, const struct stat
 	return fsetxattr(newfd, RETIRE, &t, sizeof(t), XATTR_CREATE);
 }
 
+/* A managed root can offer itself for one upgrade. Never derive a
+ * deletion target from the presence, age or prefix of a directory. */
+#define KEEP "trusted.r4.keep.v1"
+struct offer {
+	uint64_t ino;
+	char slot[20], digest[65];
+};
+
+static int keep_offer(const char *slot, const char *digest)
+{
+	struct offer o = { 0 };
+	struct stat st;
+	int fd = open("/", DIR_FLAGS);
+
+	if (!slot_name(slot) || strlen(digest) != 64 || fd < 0 || fstat(fd, &st))
+		return 1;
+	o.ino = st.st_ino;
+	strcpy(o.slot, slot);
+	strcpy(o.digest, digest);
+	return fsetxattr(fd, KEEP, &o, sizeof(o), 0) || syncfs(fd);
+}
+
+static int keep_pair(const char *from, const char *to, const char *key,
+		     const char *digest, const char *config)
+{
+	struct offer o;
+	struct stat old, next, disk;
+	int a, b;
+
+	if (!slot_name(from) || !slot_name(to) || !strcmp(from, to) || strlen(digest) != 64)
+		return 1;
+	a = open(from, DIR_FLAGS);
+	b = open(to, DIR_FLAGS);
+	if (a < 0 || b < 0 || stat(".", &disk) || fstat(a, &old) || fstat(b, &next) ||
+	    old.st_dev != disk.st_dev || next.st_dev != disk.st_dev || old.st_ino == next.st_ino ||
+	    fgetxattr(a, KEEP, &o, sizeof(o)) != sizeof(o) || o.ino != old.st_ino ||
+	    strncmp(o.slot, from, sizeof(o.slot)) || strncmp(o.digest, digest, sizeof(o.digest)) ||
+	    fremovexattr(a, KEEP) || syncfs(a))
+		return 1;
+	return mark(a, b, &old, &next, key, from, to, config) || syncfs(b);
+}
+
 /* Check for another bind of the old tree or a mount inside it. The
  * partition itself can also be mounted for data under /mnt. */
 static int in_use(const char *slot)
@@ -142,7 +184,16 @@ static int pending(const char *path)
 {
 	struct ticket t;
 	struct stat st;
-	ssize_t n = lgetxattr(path, RETIRE, &t, sizeof(t));
+	ssize_t n;
+
+	/* Selecting the source again cancels an abandoned upgrade. */
+	if (lgetxattr(path, KEEP, NULL, 0) >= 0) {
+		int fd = open(path, DIR_FLAGS);
+		if (fd < 0 || fremovexattr(fd, KEEP) || syncfs(fd))
+			return 1;
+		close(fd);
+	}
+	n = lgetxattr(path, RETIRE, &t, sizeof(t));
 
 	if (n < 0 && (errno == ENODATA || errno == ENOTSUP))
 		return 0;
@@ -222,6 +273,10 @@ int main(int argc, char **argv)
 	char pair[256], final[160];
 	int disk, fit, len, same_disk, same_fit;
 
+	if (argc == 4 && !strcmp(argv[1], "offer"))
+		return keep_offer(argv[2], argv[3]);
+	if (argc == 7 && !strcmp(argv[1], "pair"))
+		return keep_pair(argv[2], argv[3], argv[4], argv[5], argv[6]);
 	if (argc == 3 && !strcmp(argv[1], "pending"))
 		return pending(argv[2]);
 	if (argc == 6 && !strcmp(argv[1], "retire"))

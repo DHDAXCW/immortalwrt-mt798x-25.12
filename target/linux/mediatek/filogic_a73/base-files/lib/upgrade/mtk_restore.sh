@@ -379,6 +379,17 @@ r4_restore() (
 	echo "- BPI-R4 config restore -"
 	cp /etc/passwd /etc/group /etc/shadow /tmp/ &&
 		tar -C / -xpf "$tar" && tar -C / -df "$tar" || exit 1
+	# Hand off a reference only from the tar just verified, never from
+	# the live upper. Preinit runs before uci-defaults removes this member.
+	# No restored code runs here. An older image has no such reference.
+	local old ref=/overlay/.nvme-keep
+	rm -f "$ref" || echo "BPI-R4: could not clear stale handoff" >&2
+	old=$(tar -xOf "$tar" etc/uci-defaults/10_disable_services 2>/dev/null |
+		sed -nE 's/^# r4-keep-v1 ([.](nvme|r4)-root[.][A-Za-z0-9]{6}) [a-f0-9-]{36}$/\1/p')
+	if [ -n "$old" ]; then
+		(set -C; printf '%s %s\n' "$old" "$digest" > "$ref") ||
+			echo "BPI-R4: retaining old NVMe root; cannot save handoff" >&2
+	fi
 	for name in passwd group shadow; do
 		missing_lines "/tmp/$name" "/etc/$name" >> "/etc/$name" || exit 1
 		rm -f "/tmp/$name"
@@ -454,6 +465,9 @@ r4_done() {
 	elif [ -e /tmp/mtk-cleanup ]; then
 		R4_DONE_STAGE=journal-cleanup
 		r4_journal cleanup && rm -f /tmp/mtk-cleanup || return 1
+	elif [ ! -f /tmp/mtk-restored ] && [ ! -e /tmp/nvme-trial ]; then
+		# Do not carry a skipped migration into a later unrelated boot.
+		rm -f /overlay/.nvme-keep || echo "BPI-R4: stale NVMe handoff" >&2
 	fi
 	R4_DONE_STAGE=boot-receipt
 	rm -f /sysupgrade.tgz /tmp/sysupgrade.tar /tmp/mtk-restored /tmp/mtk-pending &&

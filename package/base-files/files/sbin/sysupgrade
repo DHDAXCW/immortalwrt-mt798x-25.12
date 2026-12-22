@@ -310,6 +310,7 @@ r4_require_source() {
 }
 
 mtk_backup=
+mtk_keep=
 scratch=
 if [ -f /lib/upgrade/nvme.sh ] && [ "$(board_name)" = bananapi,bpi-r4 ]; then
 	mtk_backup=/sbin/mtk-backup
@@ -370,6 +371,9 @@ create_backup_archive() {
 				fi
 			done
 			disabled="$disabled\nexit 0"
+			# This single-use reference is inert. It is absent from -b, -f
+			# and ordinary internal upgrades and confers no deletion right.
+			[ -z "$mtk_keep" ] || disabled="$disabled\n# r4-keep-v1 $mtk_keep"
 			tar_print_member "/etc/uci-defaults/10_disable_services" "$(echo -e $disabled)" "$(date -r /etc/rc.d "+%s")" || ret=1
 		fi
 
@@ -566,6 +570,9 @@ elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
 	if [ "$TEST" -eq 0 ]; then
 		if [ -n "$mtk_backup" ]; then
 			r4_require_source
+			if [ -s /tmp/nvme-device ]; then
+				mtk_keep=$(nvme_keep_ref) || mtk_keep=
+			fi
 			umask 077
 			CONFFILES=$(mktemp /tmp/mtk-list.XXXXXX) || exit 1
 			# Never reuse a leftover archive if no new backup was produced.
@@ -606,6 +613,10 @@ if [ -n "$mtk_backup" ]; then
 	intent_file=$(mktemp /tmp/mtk-intent.XXXXXX) &&
 		echo "$intent" > "$intent_file" &&
 		mv -f "$intent_file" /tmp/mtk-upgrade-intent || exit 1
+	if [ "$SAVE_CONFIG" = 1 ] && [ -n "$mtk_keep" ]; then
+		nvme_keep_offer "$CONF_TAR" "$mtk_keep" ||
+			echo "BPI-R4: cannot mark this NVMe root, retaining it after upgrade" >&2
+	fi
 fi
 
 install_bin /sbin/upgraded
