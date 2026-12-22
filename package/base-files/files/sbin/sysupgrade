@@ -439,21 +439,42 @@ if [ $CONF_BACKUP_LIST -eq 1 ]; then
 fi
 
 if [ -n "$CONF_BACKUP" ]; then
-	if [ -n "$mtk_backup" ] && [ "$SAVE_OVERLAY$SKIP_UNCHANGED" = 00 ]; then
-		umask 077
-		scratch=$(mktemp -d /tmp/mtk-export.XXXXXX) || exit 1
-		trap 'rm -rf "$scratch"; rm -f "$CONFFILES"' EXIT
-		create_backup_archive "$scratch/backup" >&2 || exit 1
-		"$mtk_backup" verify "$scratch/backup" "$scratch/list" "$SAVE_INSTALLED_PKGS" || exit 1
-		if [ "$CONF_BACKUP" = - ]; then
-			cat "$scratch/backup"
-		else
-			mv -f "$scratch/backup" "$CONF_BACKUP"
-		fi
-		exit $?
+	# Keep the original streaming semantics for incremental stdout and
+	# other boards. No regular R4 export opens the previous file for writing.
+	if [ -z "$mtk_backup" ] || { [ "$CONF_BACKUP" = - ] && [ "$SAVE_OVERLAY$SKIP_UNCHANGED" != 00 ]; }; then
+		create_backup_archive "$CONF_BACKUP"
+		exit
 	fi
-	create_backup_archive "$CONF_BACKUP"
-	exit
+	umask 077
+	export_dir=/tmp
+	if [ "$CONF_BACKUP" != - ]; then
+		case "$CONF_BACKUP" in
+			/*) export_path=$CONF_BACKUP ;;
+			*) export_path=$PWD/$CONF_BACKUP ;;
+		esac
+		export_dir=${export_path%/*}
+		export_name=${export_path##*/}
+		[ -n "$export_name" ] && [ ! -L "$export_path" ] &&
+			{ [ ! -e "$export_path" ] || [ -f "$export_path" ]; } || exit 1
+	fi
+	# An empty directory is invisible to the file-only list builder.
+	# Even -o can stream to a large disk without a second copy in RAM.
+	export_tmp=$(mktemp -d "$export_dir/.mtk-export.XXXXXX") || exit 1
+	trap 'rm -f "$CONFFILES" "$export_tmp/backup" "$export_tmp/list"; rmdir "$export_tmp"' EXIT
+	trap 'exit 1' HUP INT TERM
+	[ "$SAVE_OVERLAY$SKIP_UNCHANGED" != 00 ] || scratch=$export_tmp
+	create_backup_archive "$export_tmp/backup" >&2 || exit 1
+	if [ -n "$scratch" ]; then
+		"$mtk_backup" verify "$scratch/backup" "$scratch/list" "$SAVE_INSTALLED_PKGS" || exit 1
+	else
+		gzip -t "$export_tmp/backup" || exit 1
+	fi
+	if [ "$CONF_BACKUP" = - ]; then
+		cat "$export_tmp/backup"
+	else
+		/usr/libexec/mtk-archive --publish "$export_tmp" "$export_name"
+	fi
+	exit $?
 fi
 
 if [ -n "$CONF_RESTORE" ]; then

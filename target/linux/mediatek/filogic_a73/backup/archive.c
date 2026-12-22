@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Validate one gzip stream, repair the old sysupgrade block boundary and
  * emit a conventional tar to a private file. Never extract into / here. */
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -132,8 +136,55 @@ static void check_names(void)
 	}
 }
 
+/* Commit only an already checked local export. Keep both directories
+ * pinned and never fall back to copying over an existing destination. */
+static int publish(const char *stage, const char *name)
+{
+	struct stat st;
+	int dir, parent = -1, file = -1, rc = 1;
+
+	if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
+		return 1;
+	dir = open(stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (dir < 0)
+		goto out;
+	parent = openat(dir, "..", O_RDONLY | O_DIRECTORY);
+	if (parent < 0)
+		goto out;
+	file = openat(dir, "backup", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (file < 0 || fstat(file, &st) || !S_ISREG(st.st_mode) ||
+	    st.st_nlink != 1 || st.st_size <= 0 || fsync(file))
+		goto out;
+	if (!fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW)) {
+		if (!S_ISREG(st.st_mode))
+			goto out;
+	} else if (errno != ENOENT) {
+		goto out;
+	}
+	if (renameat(dir, "backup", parent, name))
+		goto out;
+	if (fsync(parent)) {
+		fprintf(stderr, "备份已替换，但目录同步失败，请核对目标文件。\n");
+		rc = 2;
+	} else {
+		rc = 0;
+	}
+out:
+	if (rc == 1)
+		fprintf(stderr, "备份未替换，请检查目标路径及剩余空间。\n");
+	if (file >= 0)
+		close(file);
+	if (parent >= 0)
+		close(parent);
+	if (dir >= 0)
+		close(dir);
+	return rc;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 4 && !strcmp(argv[1], "--publish"))
+		return publish(argv[2], argv[3]);
 	int local = argc == 2 && !strcmp(argv[1], "--local");
 	if (argc != 1 && !local)
 		return 1;
