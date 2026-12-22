@@ -7,8 +7,13 @@
 独立板工具 `tools/verify_account.py` 仅供手动取证，不随运行包安装。在有独立恢复的标准 R4 上把 `tools/verify_account.py` 和 `tools/cx0_boot.py` 放在同一个私有目录。两个文件和目录均须归 root 所有，不可由组或其他用户写入。只使用固定的 25.12 版本。采集前核对文件、实际启动镜像与恢复条件，确保实验板没有活动采集器、并发诊断或待决交换。
 
 * Traffic r53、r59 的 identity.py 必须与 26ec704 所含文件逐字节匹配且没有安装策略，此时读取工具自带的同版只读策略。旧版不遵守双锁，进程检查只能发现观察时正在运行的任务，不能阻止其它任务在两次检查之间启动。工具不会停止或重启任何服务。
-* Traffic r61 的 identity.py 与配套启动策略须同时匹配工具内的固定摘要。兼容先前 96f97c9 的配套文件。缺失、损坏、混装、替换文件或目录时拒绝，不能改用旁边的文件继续。
-* capture 要求真实持久根和本次启动独立核准的恢复凭据。缺失、恢复未完成、隔离记录仍在、锁变化或回执前后凭据改变时拒绝。对新编译的同线镜像，在 capture 和 verify 两端用 `--reference-release` 指定从已独立核验的 FIT 提取的 etc/openwrt_release 副本。必须先核对固件摘要、构建日志内层 SHA 和版本。工具只允许固定模板中的版本号变化，并保留内核模块、四份镜像、用量程序、启动配置和板型校验。不得把待测机的版本文件作为独立依据。离线 verify 只检查记录一致性，不能证明硬件来源。禁止由启动服务自动签发凭据。未经独立恢复确认不得继续取样。
+* Traffic r61、r64 的 identity.py 与配套启动策略须同时匹配工具内的固定摘要。兼容先前 96f97c9 的配套文件。缺失、损坏、混装、替换文件或目录时拒绝，不能改用旁边的文件继续。
+* capture 要求真实持久根和本次启动独立核准的恢复凭据。缺失、恢复未完成、隔离记录仍在、锁变化或回执前后凭据改变时拒绝。对 ReBB f195e6c 的同线镜像，在 capture 和 verify 两端用 `--reference-root` 指定从已独立核验的 FIT 提取的独立根目录。`--reference-release` 仅适用于旧模块及旧镜像摘要不变的历史组合。必须先核对固件摘要、构建日志内层 SHA 和版本。工具只允许固定模板中的版本号变化，并保留内核模块、四份镜像、用量程序、启动配置和板型校验。不得把待测机的版本文件作为独立依据。离线 verify 只检查记录一致性，不能证明硬件来源。禁止由启动服务自动签发凭据。未经独立恢复确认不得继续取样。
+
+r63 的单批回执核对使用 `--reference-root DIR --require-receipt`。两端使用同一独立根目录和同一个新挑战值。工具按参考模块的 `mtk_acc6_receipt=1` 标记选择扩展接口，只提交一次，失败不降级重发。旧接口与 Traffic 的 CT 计量口径保持不变。
+
+* 扩展接口复用 ACC6 的命令和 SRAM 布局，成功后在 2116 字节原返回区末尾追加 56 字节。记录本次打开时的驱动代次、成功 NET 交换数、时钟、序号、条数、四个原始 ACK 字和主机单调起止时间。第一个 NET 可能是能力协商，起止时间只包围数据交换。
+* 离线重算请求、384 字节结果和周期的回执，核对末次 NET 时间，并在空闲基线下要求滚动周期与本次 ACK 周期相等。代次在同一模块重新上线时变化，不能跨重启单独标识设备。回执可用于一致性检查，不能认证设备、证明当前运行镜像或代表应用流量。
 
 核验时须同时满足两层单调时间约束。完整取证严格小于 500 ms，CX0 的末次 NET 发送和确认还须位于同次 ioctl 起止时间向下取整的毫秒区间内。采集过程中若已超时或交换不匹配，不发第二组 TRM。时间一致仅是必要条件，同毫秒并发无法由时戳单独区分，仍需独占采集、挑战与完整结果核对。
 
@@ -74,12 +79,16 @@ done
 
 要求有串口、可恢复镜像、独立收发端和隔离网络。仅用于自己的测试流量。专用构建需要非安全启动 BPI-R4、4 KiB 页、WARP V3、MT7990、WED 与 HNAT，关闭 EN_HWIFI_NPU_SUPPORT、原厂 kmod-npu 及其依赖包、原厂安全固件和 mirror bundle。选中 kmod-npu-unicast 和 KERNEL_MTK_WDMA_SHADOW，重新生成整套内核和模块。确认内核 .config 中 MTK_HNAT_WDMA_COPY、MTK_WDMA_SHADOW 都为 y。不要混装不同配置的模块。
 
+r63 的专用镜像与驱动须成对使用。CX3 在私有 TDMA 回环完成并逐字节比对后，按方向记录第一次验证通过的 S07 编号。共享报告沿用同一个发布序号，追加 ORD1、启动编号和两组 32 字节的顺序表。线上编号 0 至 31 对应表内 1 至 32，零表示未填。重复、缺号、错序、会话更换、前后报告混版均不通过。此顺序是 CX3 核验顺序，不代表物理端口的收发时刻。
+
+新验收一律加 `--require-order`。旧位图可在不加该选项时回放，`cx3_order_verified` 为 false。该字段只核对所提供记录的顺序。现场还须核对两台接收设备、路径来源、独立恢复、原包完整性、负载、拥塞和停用后的基线。专用镜像独占 TOPS，禁止与原厂管理固件同时运行。普通固件不会加载这条专用路径。
+
 请两端同时更新到第 2 版端点格式。第 1 版缺少逐轮回显标识，无法参与验收。每轮重新生成十进制 TOKEN，只在同一轮的两台终端和路由器之间共用。把 tools/verify_shadow.py 和固件树 package/mtk/applications/luci-app-dpdk/tools/s07/sequence.py 放在两端同一目录。使用 Python 3.9 或更新版本。地址使用私网单播 IPv4 或 fd00::/8，每轮两端同一地址族，使用 UDP 47988 和 47989 端口。
 
 1. 在终端用 `python3 verify_shadow.py token` 取得 TOKEN。在专用测试板等 WARP 和无线就绪后，加载 `insmod mtk-wdma-copy.ko arm=0x57445302 token="$TOKEN" shadow_stall=0`。模块路径按镜像实际位置填写。不要传 existing_flows 或 rules。
 2. 在测试板执行 `cat /sys/bus/platform/drivers/mt7988-unicast/*/stats >before.txt`。检查 active=1、canary=1、s07_token 对应本轮、pending=0，且每个队列的 offered 等于 rx。把同一行的十进制 canary_id 记为 CANARY，分别传给两端。遇到 EAGAIN 时在空闲时重读。任何启动失败、设备重置、DMA 超时或计数异常都要停止验收。
 3. 先在独立有线端执行 `python3 verify_shadow.py receive "$WIRED" "$WIRELESS" "$TOKEN" --canary-id "$CANARY" >rx.json`，再在无线端执行 `python3 verify_shadow.py send "$WIRELESS" "$WIRED" "$TOKEN" --canary-id "$CANARY" >tx.json`。原始 32 个请求保持不变。接收端为每轮生成 16 字节随机标识，在每个回显中携带它和本轮 canary_id。发送端收到匹配的完整回显后再发送下一包。两端都留出 500 毫秒观察尾部重复包。
-4. 两端完成后，等队列清空，以相同方式保存 after.txt。将四个文件放在一起，执行 `python3 verify_shadow.py compare up tx.json rx.json before.txt after.txt`。原包、TDMA 环与生产队列分别对账。下行调换收发端和地址，使用 down。两台独立无线终端经同一 R4 转发时使用 peer，并确认双向位图。不能使用同机回环代替设备。
+4. 两端完成后，等队列清空，以相同方式保存 after.txt。将四个文件放在一起，执行 `python3 verify_shadow.py compare up tx.json rx.json before.txt after.txt --require-order`。原包、TDMA 环与生产队列分别对账。下行调换收发端和地址，使用 down。两台独立无线终端经同一 R4 转发时使用 peer，并确认双向位图。不能使用同机回环代替设备。
 5. 每种方向先做基线，再用全新会话、全新 TOKEN 和 shadow_stall=1 重做，两端 send 和 receive 都加 `--stall`。只在序号 0 通过 TDMA 比较后暂停副本消费者一次，持续 500 ms。序号 1 至 6 要在暂停期进入私有队列，随后 25 包要在恢复后完成。保留双方、测试板和测试拓扑的独立记录。会话结束后在专用板正常卸载模块。若硬件无法确认停机，驱动会保留内存引用，停止实验并断电恢复，禁止强制卸载。
 
 ## 结果边界
@@ -101,7 +110,7 @@ for t in tests/unicast_*.py tests/wdma_*.py; do python3 -B "$t" || exit 1; done
 
 ## 专用 DMA 的离线三轮复核
 
-`python3 tools/verify_shadow.py series DIR` 仅读取已封存的数据，不打开网络或设备。仅适用于上文专用固件的版本 2 回显。正常组也是专用观察器在运行，原厂转发基线需另测。此组与 DPDK 工具目录中的四阶段独立接收端记录不可混用。
+`python3 tools/verify_shadow.py series DIR --require-order` 仅读取已封存的数据，不打开网络或设备。仅适用于上文专用固件的版本 2 回显。正常组也是专用观察器在运行，原厂转发基线需另测。此组与 DPDK 工具目录中的四阶段独立接收端记录不可混用。
 
 在收集前独立保管 DIR/plan.json。字段为 direction（up、down 或 peer）、ipv6（布尔）、tokens（normal、paused、recovery 三个各不相同的非零 32 位无符号整数）、max_echo_ns（发送端本机测得的单次请求至回显上限，正整数，单位为纳秒，最多 2 秒）。门限应依据独立基线确定。三轮在同名子目录各保存 tx.json、rx.json、before.txt、after.txt。前后两轮不暂停，中间一轮要求 500 ms 暂停和本轮恢复位图。三轮必须有各自的新 canary 和回显标识，保持地址族、方向、队列掩码及承载标记的队列集合一致。更换拓扑后应重新分组。
 

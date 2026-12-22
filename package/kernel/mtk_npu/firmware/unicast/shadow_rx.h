@@ -37,6 +37,8 @@ struct sh_out {
 	struct report mark[9];
 	/* Data comes only from a completed and byte-checked TDMA RX. */
 	u32 rings[2][NRX], train[2], stalled[2], repeats[2], bad, token;
+	/* CX3 consumption order of byte-verified S07 copies only. */
+	u32 order[2][8], recorded[2];
 };
 struct sh_host { u32 addr, id, generation, n; };
 struct sh_grant { u32 start, size, generation; };
@@ -891,6 +893,8 @@ static u32 sh_canary(struct sh_out *o)
 	return 0;
 }
 
+_Static_assert(SH_RESULT + 37 * 4 <= SH_HOST_DIR(0), "ordered shadow report");
+
 static void sh_output_report(struct sh_out *o)
 {
 	for (u32 q = 0; q < 9; ++q) {
@@ -903,7 +907,7 @@ static void sh_output_report(struct sh_out *o)
 	}
 	/* One coherent snapshot across RX rings. Keep uplink and downlink
 	 * separate so that a peer transfer can legitimately hit both. */
-	u32 fields[18];
+	u32 fields[36];
 	for (u32 i = 0; i < NRX; ++i) {
 		fields[i] = o->count[i];
 		fields[4 + i] = o->rings[0][i];
@@ -915,7 +919,13 @@ static void sh_output_report(struct sh_out *o)
 	fields[15] = o->repeats[1];
 	fields[16] = o->bad;
 	fields[17] = o->token;
-	sh_write_stats(SH_RESULT, fields, 18);
+	/* Publish both directions with the exact same sequence as the masks. */
+	fields[18] = 0x3144524fu; /* ORD1 */
+	fields[19] = o->start_id;
+	for (u32 dir = 0; dir < 2; ++dir)
+		for (u32 i = 0; i < 8; ++i)
+			fields[20 + dir * 8 + i] = o->order[dir][i];
+	sh_write_stats(SH_RESULT, fields, 36);
 }
 
 static void sh_seen(struct sh_out *o, u32 q, u32 len, u32 ring, u32 phase)
@@ -940,8 +950,21 @@ static void sh_seen(struct sh_out *o, u32 q, u32 len, u32 ring, u32 phase)
 	o->bad += v->corrupt - bad;
 	o->repeats[dir] += v->duplicate - dup;
 	if (bit) {
-		if (o->train[dir] & bit)
+		if (o->train[dir] & bit) {
 			o->repeats[dir]++;
+		} else {
+			u32 pos = o->recorded[dir], v = bit, ordinal = 1;
+
+			if (pos >= 32 || (bit & (bit - 1))) {
+				o->bad++;
+				return;
+			}
+			/* One-based marker IDs leave zero as unpublished padding. */
+			while (v >>= 1)
+				++ordinal;
+			o->order[dir][pos / 4] |= ordinal << (8 * (pos % 4));
+			o->recorded[dir] = pos + 1;
+		}
 		o->train[dir] |= bit;
 		o->rings[dir][ring] |= bit;
 		if (phase == 1)

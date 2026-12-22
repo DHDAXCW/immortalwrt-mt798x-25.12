@@ -735,8 +735,13 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 	if (!mutex_trylock(&c->reader))
 		return -EBUSY;
 	if (shadow) {
-		n = wdma_shadow_stats(c->observer, buf,
-				      READ_ONCE(c->running) && !READ_ONCE(c->failed));
+		bool active = READ_ONCE(c->running) && !READ_ONCE(c->failed) &&
+			      copy_confirmed(c);
+
+		n = wdma_shadow_report(c->observer, buf, active, c->start_id, token);
+		if (active && (READ_ONCE(c->failed) || !READ_ONCE(c->running) ||
+			       !copy_confirmed(c)))
+			n = -EIO;
 		goto out;
 	}
 	if (READ_ONCE(c->failed) || !READ_ONCE(c->running)) {
