@@ -74,4 +74,15 @@ struct dpdk_account_trace {
 	struct dpdk_account_receipt receipt;
 };
 #define DPDK_ACCOUNT_TRACE _IOWR('R', 0x80, struct dpdk_account_trace)
+
+/* Only the selector and fresh challenge are inputs. The driver builds
+ * the ACC6 records from its own sealed, one-shot WDMA ASM observation.
+ * No packet data, pointers, forwarding configuration or DMA addresses.
+ */
+struct dpdk_asm_trace {
+	__u32 generation, token, source;
+	__u8 challenge[16];
+	struct dpdk_account_trace trace;
+};
+#define DPDK_ASM_TRACE _IOWR('R', 0x81, struct dpdk_asm_trace)
 #endif
