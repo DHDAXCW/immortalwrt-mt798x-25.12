@@ -29,6 +29,14 @@ FILES = {
     '/lib/firmware/mediatek/tops-offload-mirror.img': '645ce39c15b84f74d78d39dba43618631e0bb461f9d0b6c5de4e7ea94b6e78a5',
     '/lib/firmware/mediatek/tops-offload.img': '029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955',
 }
+# f195e6c changed both ReBB images and the host multicast ABI. Never
+# combine the new blobs with the historical npu.ko hash above.
+REBB_F195E6C = {
+    '/lib/firmware/mediatek/tops-mgmt.img': 'a328f61c31d6a4f6f30bf416b78be29159bceeba7883875d6714d3be9924d5de',
+    '/lib/firmware/mediatek/tops-offload-rx.img': '01ec10d7ac086403eb97c55a60798ee037121797c8c2d095bd96c32b0c3d71a7',
+    '/lib/firmware/mediatek/tops-offload-mirror.img': 'd83e9b5c44860bb11d80658b7835976f2aa514ef2472191a8687904f0a3bee8a',
+    '/lib/firmware/mediatek/tops-offload.img': 'afab55917f3b9c3e55fbe8deb9696442218f182157e76e3789a726f9d11372e2',
+}
 
 
 def check(value, msg):
@@ -275,6 +283,34 @@ def image_profile(reference):
     return hashlib.sha256(raw).hexdigest(), rev[0].decode('ascii')
 
 
+def reference_profile(root):
+    """Pin one independent, extracted FIT for both capture and offline replay."""
+    root = root.resolve(strict=True)
+    check(root != Path('/'), 'need an independent reference root')
+
+    def external(name):
+        live = Path(name)
+        ref = (root / name.lstrip('/')).resolve(strict=True)
+        check(root in ref.parents and ref.is_file() and
+              (not live.exists() or not ref.samefile(live)), 'not an independent file')
+        return ref
+
+    key, revision = image_profile(external('/etc/openwrt_release'))
+    module = '/lib/modules/6.12.122/npu.ko'
+    blob = read_node(external(module), 8 << 20)
+    check(blob[:6] == b'\x7fELF\x02\x01' and blob[16:20] == b'\x01\x00\xb7\x00' and
+          b'\x00name=npu\x00' in blob and b'vermagic=6.12.122 ' in blob and
+          all(v.encode('ascii') + b'\x00' in blob for v in REBB_F195E6C.values()),
+          'wrong module or firmware generation')
+    pins = dict(REBB_F195E6C)
+    pins[module] = hashlib.sha256(blob).hexdigest()
+    pins[USAGE] = FILES[USAGE]
+    for name, digest in {**pins, '/etc/modules.d/70-npu-autoload': AUTOLOAD}.items():
+        check(hashlib.sha256(read_node(external(name), 8 << 20)).hexdigest() == digest,
+              'mixed reference files')
+    return {key: revision}, pins
+
+
 def boot_profile(challenge):
     check_veto()
     release=hashlib.sha256(read_node('/etc/openwrt_release')).hexdigest()
@@ -478,12 +514,17 @@ if __name__=='__main__':
     c.add_argument('--isolated-recovery-board',action='store_true',required=True)
     c.add_argument('challenge')
     for cmd in (v, c):
-        cmd.add_argument('--reference-release', type=Path,
+        refs = cmd.add_mutually_exclusive_group()
+        refs.add_argument('--reference-root', type=Path,
+                          help='independently verified, extracted r62 FIT root (never the live root)')
+        refs.add_argument('--reference-release', type=Path,
                          help='independent /etc/openwrt_release copy extracted from the verified FIT')
     args=cli.parse_args()
     data={'challenge':args.challenge}
     try:
-        if args.reference_release:
+        if args.reference_root:
+            RELEASES, FILES = reference_profile(args.reference_root)
+        elif args.reference_release:
             ref = args.reference_release
             check(ref.resolve() != Path('/etc/openwrt_release') and
                   (not Path('/etc/openwrt_release').exists() or
