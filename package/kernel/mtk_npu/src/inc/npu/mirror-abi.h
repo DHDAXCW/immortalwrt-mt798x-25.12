@@ -60,4 +60,18 @@ struct dpdk_delta_batch {
 	struct dpdk_totals totals;
 };
 #define DPDK_ACCOUNT _IOWR('R', 0x74, struct dpdk_delta_batch)
+
+/* Optional host receipt for one validated ACC6 exchange. No new SRAM
+ * layout or firmware opcode. Times are monotonic ns, low word first.
+ */
+struct dpdk_account_receipt {
+	__u32 version, generation, net_acks, clock_hz;
+	__u32 sequence, count, ack[4];
+	__u32 send[2], done[2];
+};
+struct dpdk_account_trace {
+	struct dpdk_delta_batch batch;
+	struct dpdk_account_receipt receipt;
+};
+#define DPDK_ACCOUNT_TRACE _IOWR('R', 0x80, struct dpdk_account_trace)
 #endif

@@ -17,6 +17,8 @@ import sys
 import time
 
 COMMAND = 0xc8445274
+TRACE_COMMAND = 0xc87c5280
+RECEIPT = struct.Struct("<10I2Q")
 MAGIC = 0x52344d31
 CORES = ('Core0', 'Core1', 'Core2', 'Core3', 'CoreM')
 BASE = '/proc/npu/'
@@ -177,10 +179,32 @@ def check_prefix(e):
     return peak,hz
 
 
-def verify(e, challenge):
+def check_receipt(e, buf, expected, acks, hz, total):
+    """Cross-check the four mailbox words against this exact ACC6 transaction."""
+    text = e['receipt_hex']
+    check(type(text) is str and re.fullmatch('[0-9a-f]{112}', text), 'receipt encoding')
+    ver, gen, net, freq, seq, count, a, b, c, tag, sent, done = RECEIPT.unpack(bytes.fromhex(text))
+    check(ver == 1 and gen and net == acks and freq == hz and seq == c and
+          tag == 0x36434341 and count == 4, 'receipt identity')
+    core = e['returned']['cores'][0]
+    check(integer(e['issue_ns']) <= sent < done <= integer(e['return_ns']) and
+          sent//10**6 <= decimal(core['last_send_ms']) <= decimal(core['last_ack_ms']) <= done//10**6,
+          'receipt transport time')
+    elapsed = a ^ (MAGIC ^ 0xffffffff)
+    check(0 < elapsed <= 3*(hz//1000) and elapsed == total, 'receipt cycles or concurrent work')
+    # Firmware covers all eight rules, active records only, and all result bytes.
+    digest = 2166136261 ^ seq ^ count ^ tag
+    for value in buf[4:196 + 48*count] + expected:
+        digest = ((digest ^ value) * 16777619) & 0xffffffff
+    check(b == ((((digest ^ elapsed) * 16777619) & 0xffffffff) ^ tag), 'receipt mismatch')
+    return dict(driver_generation=gen, sequence=seq, mailbox_ns=done-sent, call_cycles=elapsed)
+
+
+def verify(e, challenge, *, traced=False):
     buf,expected=vector(challenge)
-    check(integer(e['schema'])==1 and e['kind'] in ('isolated-r4','host-model') and
-          e['challenge']==challenge and e['files']==FILES and integer(e['ioctl'])==COMMAND and
+    check(integer(e['schema'])==(2 if traced else 1) and ('receipt_hex' in e)==traced and
+          e['kind'] in ('isolated-r4','host-model') and
+          e['challenge']==challenge and e['files']==FILES and integer(e['ioctl'])==(TRACE_COMMAND if traced else COMMAND) and
           integer(e['rc'])==0 and 'failure' not in e,'record identity')
     profile=validate_boot(e) if e['kind']=='isolated-r4' else None
     peak,hz=check_prefix(e)
@@ -197,10 +221,11 @@ def verify(e, challenge):
           first//10**6<=mailbox(e['start'])<=mailbox(e['ready'])<=issued//10**6 and
           done//10**6<=mailbox(e['returned'])<=mailbox(e['end'])<=last//10**6,
           'late or incoherent trace')
+    receipt = check_receipt(e,buf,expected,acks,hz,n) if traced else {}
     return dict(scope=e['kind'],file_profile=profile,challenge=challenge,semantic_match=True,
                 submitted_rows=4,transport_acks=acks,trm_acks=10,peak_milli=peak,
                 observed_cycles=n,ioctl_ns=done-issued,receipt_origin_authenticated=False,
-                active_image_verified=False,per_call_cycles_verified=False,
+                active_image_verified=False,per_call_cycles_verified=traced,**receipt,
                 hardware_fork_verified=False,production_traffic_measured=False)
 
 
@@ -288,7 +313,7 @@ def image_profile(reference):
     return hashlib.sha256(raw).hexdigest(), rev[0].decode('ascii')
 
 
-def reference_profile(root):
+def reference_profile(root, *, with_features=False):
     """Pin one independent, extracted FIT for both capture and offline replay."""
     root = root.resolve(strict=True)
     check(root != Path('/'), 'need an independent reference root')
@@ -313,7 +338,12 @@ def reference_profile(root):
     for name, digest in {**pins, '/etc/modules.d/70-npu-autoload': AUTOLOAD}.items():
         check(hashlib.sha256(read_node(external(name), 8 << 20)).hexdigest() == digest,
               'mixed reference files')
-    return {key: revision}, pins
+    # Never probe by retrying the ioctl with the older ABI. A trace-capable
+    # module in the independent reference requires the trace during replay too.
+    profile = ({key: revision}, pins)
+    if with_features:
+        return (*profile, b'\x00mtk_acc6_receipt=1\x00' in blob)
+    return profile
 
 
 def boot_profile(challenge):
@@ -454,7 +484,7 @@ def boot_gate():
     return admission
 
 
-def capture(e):
+def capture(e, *, traced=False):
     buf,expected=vector(e['challenge'])
     e['boot_before']=boot_profile(e['challenge'])
     admission = boot_gate()
@@ -466,7 +496,9 @@ def capture(e):
         check(admission() == (grant, None), 'root or approval changed')
 
     path,e['files']=board()
-    e.update(schema=1,kind='isolated-r4',ioctl=COMMAND,
+    if traced:
+        buf.extend(bytes(RECEIPT.size))
+    e.update(schema=2 if traced else 1,kind='isolated-r4',ioctl=TRACE_COMMAND if traced else COMMAND,
              request_sha256=hashlib.sha256(buf[:1732]).hexdigest())
     with collector_locks() as stable, open(BASE+'communication','rb') as guard:
         # Cooperating captures only. Other consumers are not paused or killed.
@@ -487,7 +519,7 @@ def capture(e):
             check(e['begin_ns']//10**6<=mailbox(e['start'])<=mailbox(e['ready'])<=e['issue_ns']//10**6
                   and 0<=e['issue_ns']-e['begin_ns']<500_000_000, 'expired before dispatch')
             try:
-                e['rc']=fcntl.ioctl(fd,COMMAND,buf,True)
+                e['rc']=fcntl.ioctl(fd,e['ioctl'],buf,True)
             except OSError as error:
                 e['return_ns']=time.monotonic_ns()
                 e['rc']=-error.errno
@@ -501,11 +533,16 @@ def capture(e):
             e['return_ns']=time.monotonic_ns()
         confirmed()
         e['returned']=health()
-        e['result_hex']=buf[1732:].hex()
-        check(buf[1732:]==expected and e['rc']==0,'wrong result')
+        e['result_hex']=buf[1732:2116].hex()
+        check(buf[1732:2116]==expected and e['rc']==0,'wrong result')
         check(e['return_ns']-e['begin_ns']<500_000_000,'late response')
-        exchange_window(e)
+        acks = exchange_window(e)
         e['measured']=read_node(BASE+'mirror-load',256).decode()
+        if traced:
+            e['receipt_hex'] = buf[2116:].hex()
+            hz, total = cycles(e['measured'])
+            check(hz == cycles(e['idle'])[0], 'clock changed')
+            check_receipt(e,buf,expected,acks,hz,total)
         confirmed()
         # Do not issue a second set of five TRM reads on expired evidence.
         check(0<=time.monotonic_ns()-e['begin_ns']<500_000_000, 'expired before postflight')
@@ -516,7 +553,7 @@ def capture(e):
         e['boot_after']=boot_profile(e['challenge'])
         check(board()==(path,e['files']),'board changed during capture')
         confirmed()
-        verify(e,e['challenge'])
+        verify(e,e['challenge'],traced=traced)
 
 
 if __name__=='__main__':
@@ -529,16 +566,19 @@ if __name__=='__main__':
     c.add_argument('--isolated-recovery-board',action='store_true',required=True)
     c.add_argument('challenge')
     for cmd in (v, c):
+        cmd.add_argument('--require-receipt', action='store_true',
+                         help='require a trace-capable module in --reference-root and a per-call ACC6 reply')
         refs = cmd.add_mutually_exclusive_group()
         refs.add_argument('--reference-root', type=Path,
-                          help='independently verified, extracted r62 FIT root (never the live root)')
+                          help='independently verified, extracted FIT root (never the live root)')
         refs.add_argument('--reference-release', type=Path,
                          help='independent /etc/openwrt_release copy extracted from the verified FIT')
     args=cli.parse_args()
     data={'challenge':args.challenge}
     try:
+        traced = False
         if args.reference_root:
-            RELEASES, FILES = reference_profile(args.reference_root)
+            RELEASES, FILES, traced = reference_profile(args.reference_root, with_features=True)
         elif args.reference_release:
             ref = args.reference_release
             check(ref.resolve() != Path('/etc/openwrt_release') and
@@ -546,11 +586,12 @@ if __name__=='__main__':
                    not os.path.samefile(ref, '/etc/openwrt_release')), 'use an independent image reference')
             key, revision = image_profile(ref)
             RELEASES[key] = revision
+        check(traced or not args.require_receipt, 'trace-capable reference root required')
         if args.mode=='verify':
             data=parse(read_node(args.record,32768))
-            print(json.dumps(verify(data,args.challenge)))
+            print(json.dumps(verify(data,args.challenge,traced=traced)))
         else:
-            capture(data)
+            capture(data,traced=traced)
             print(json.dumps(data))
     except (ValueError,TypeError,KeyError,AttributeError,OSError,subprocess.SubprocessError,RecursionError) as error:
         if args.mode=='capture':
