@@ -221,23 +221,28 @@ VETO = ('/etc/config/.traffic-cx0.fault', '/etc/traffic/cx0.fault', '/tmp/traffi
         '/tmp/traffic-cx0/cx0.cooling', '/tmp/traffic/cx0.cooling')
 
 
-GUARDS = ('/tmp/traffic-cx0/cx0.lock', '/tmp/traffic/cx0.lock')
+STORAGE_LOCK = '/tmp/.mtk-nvme-lock'
+GUARDS = ('/tmp/traffic-cx0/cx0.lock', '/tmp/traffic/cx0.lock', STORAGE_LOCK)
 
 
 @contextmanager
 def collector_locks():
-    # Same nonblocking order as Traffic. Never create state on a stock
-    # system. A missing lock must remain missing throughout the sample.
+    # Use the same order as Traffic after approval. Do not create any
+    # collector state. The shared storage lock also covers first export.
     with ExitStack() as stack:
         pins = {}
         for path in GUARDS:
+            storage = path == STORAGE_LOCK
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = os.open(path, flags | (os.O_CREAT if storage else 0), 0o600)
             except FileNotFoundError:
+                if storage:
+                    raise
                 pins[path] = None
                 continue
             stack.callback(os.close, fd)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, (fcntl.LOCK_SH if storage else fcntl.LOCK_EX) | fcntl.LOCK_NB)
             info = os.fstat(fd)
             check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
                   info.st_uid == os.geteuid() and not info.st_mode & 0o022,
@@ -366,7 +371,9 @@ def measure():
 
 TRAFFIC = Path('/usr/share/traffic')
 LAB = Path(__file__).resolve().parent
-POLICY_SHA = '8d925411cdbd3b0b5c175f4cd65830583cfb6cd2d2fc73d8e6b5a4fb30376a4a'
+POLICY_SHA = '03047e0f8ab80e78f6bc78088b74492d6bc2da49f3f71264d02542c897b16214'
+PREVIOUS_POLICY_SHA = '8d925411cdbd3b0b5c175f4cd65830583cfb6cd2d2fc73d8e6b5a4fb30376a4a'
+R64_SHA = '139c6088058c993845983ba0d588d0bd24afb579ad301409b4c399674b454e29'
 R61_SHA = 'a52a850d8891bce8007b3af7cf9de9b4b70e158fc7134cb8786f97815d1fe503'
 R54_SHA = '21fa2eb4e6c7d6f31093b72ea3d785deaa8c897dd95b93fd81bfddbd424bc751'
 R53_SHA = '8f6564b04b521828b7406384f48879654046a56571b0e091f232f823a199073a'
@@ -389,9 +396,8 @@ def quiet_legacy():
 
 
 def boot_gate():
-    # Only the exact r53/r59 collector without an installed policy can
-    # use the identical policy delivered with this stand-alone tool.
-    # Never mask a damaged installed policy, even when a good copy exists.
+    # Legacy collectors may use the new checks from this tool only if
+    # their exact previous policy (or the r53 absence) is pinned too.
     def pin(path, directory=False):
         info = os.lstat(path)
         kind = stat.S_ISDIR if directory else stat.S_ISREG
@@ -405,6 +411,7 @@ def boot_gate():
     ident = pin(collector)
     check(0 < ident[3] <= 131072, 'wrong collector size')
     version = hashlib.sha256(collector.read_bytes()).hexdigest()
+    legacy = None
     try:
         os.lstat(installed)
     except FileNotFoundError:
@@ -412,8 +419,14 @@ def boot_gate():
               'policy missing on unknown Traffic version')
         path = LAB/'cx0_boot.py'
     else:
-        check(version in (R54_SHA, R61_SHA), 'mixed collector and installed policy')
+        check(version in (R54_SHA, R61_SHA, R64_SHA), 'mixed collector and installed policy')
         path = installed
+        if version != R64_SHA:
+            info = pin(installed)
+            check(0 < info[3] <= 16384, 'wrong policy size')
+            if hashlib.sha256(installed.read_bytes()).hexdigest() == PREVIOUS_POLICY_SHA:
+                legacy = info
+                path = LAB/'cx0_boot.py'
     folder = pin(path.parent, True)
     policy = pin(path)
     check(0 < policy[3] <= 16384, 'wrong policy size')
@@ -428,7 +441,9 @@ def boot_gate():
         check(pin(TRAFFIC, True) == parent and pin(collector) == ident and
               pin(path.parent, True) == folder and pin(path) == policy,
               'policy or package changed')
-        if path != installed:
+        if legacy is not None:
+            check(pin(installed) == legacy, 'legacy policy changed')
+        elif path != installed:
             try:
                 os.lstat(installed)
             except FileNotFoundError:
