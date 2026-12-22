@@ -223,9 +223,11 @@ return view.extend({
 			return wrap;
 		};
 		const inspect = E('button',{type:'button','class':'ei-inspect'},'检查核心');
-		const inspected = E('small',{'class':'ei-inspected',role:'status'},'sing-box 核心');
+		const inspected = E('p',{role:'status'});
 		const features = {tcp:'TCP 收发',ws:'WebSocket 接收',grpc:'gRPC Lite 接收'};
 		const marks = {};
+		const results = div('ei-core-results',Object.entries(features).map(([key,title])=>
+			div('ei-core-line',[E('span',{},title),marks[key]=E('b',{},'—')])));
 		let coreRequest=0, lastCheck='';
 		function cancelCheck() {
 			coreRequest++;
@@ -242,7 +244,17 @@ return view.extend({
 			const id=++coreRequest;
 			inspect.disabled=true;
 			inspect.textContent='检查中…';
-			if (!lastCheck) inspected.textContent='正在读取核心标记…';
+			for (const mark of Object.values(marks)) mark.className='';
+			inspected.textContent='正在读取核心标记…'+(lastCheck?' 上次快照 · '+lastCheck:'');
+			ui.showModal('PassWall · sing-box 核心',[
+				inspected, results,
+				E('p',{},'普通 TCP 收发要求同一核心具备发送和接收标记。实际硬件完成量见诊断详情。'),
+				div('right',[E('button',{'class':'btn',type:'button',click:()=>{
+					cancelCheck();
+					ui.hideModal();
+					inspect.focus();
+				}},'关闭')])
+			],'ei-core-dialog');
 			const errors={absent:'未找到 sing-box',busy:'检查正在进行，请稍后重试',
 				limit:'检查超出资源限制',changed:'核心已变化，请重新检查',
 				timeout:'检查超时，请重试',unavailable:'无法读取核心文件'};
@@ -290,7 +302,7 @@ return view.extend({
 			}
 		};
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r19'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r21'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
 				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','“已保存”来自配置文件，“当前”来自驱动回读。先选择模式，再点应用。硬件就绪只表示通过自检，有吞吐需要同一代次的两个有效样本。软件模式下仍可能有其他硬件请求。速率不含 IPsec。')])
@@ -308,20 +320,15 @@ return view.extend({
 					div('ei-controls',[mode,apply]),note,field('savedMode','small')
 				]),
 				div('ei-setting ei-tx',[
-					div('ei-row ei-card-head',[E('h3',{},'PassWall · Trojan 加速'),
-						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 加速','已保存的策略与当前策略文件可能不同。检测到进程也不能确认策略生效。PassWall 请选择配套的 sing-box，使用 TLS 1.3 和 AES-GCM。EIP-197 优先可尝试接管 Trojan TCP 收发。BPI-R4 配套核心还支持 WebSocket 和 gRPC Lite 的 TCP 下载解密，上传由 Go 处理。后两种传输需标准 TLS、有效证书和 SNI，关闭 uTLS、分片、早期数据和多路复用。条件不符时使用软件。切换只影响新连接，不重启 PassWall。统计为全机累计值，请核对硬件完成增量。')])]),
-					div('ei-controls',[txMode,txApply]), E('p',{'role':'status'},field('hint','small')),field('savedPolicy','small')
+					div('ei-row ei-card-head',[
+						div('ei-title',[E('h3',{},'PassWall · Trojan 加速'),
+							info('ei-trojan','关于 Trojan 加速','已保存的策略与当前策略文件可能不同。检测到进程也不能确认策略生效。PassWall 请选择配套的 sing-box，使用 TLS 1.3 和 AES-GCM。EIP-197 优先可尝试接管 Trojan TCP 收发。BPI-R4 配套核心还支持 WebSocket 和 gRPC Lite 的 TCP 下载解密，上传由 Go 处理。后两种传输需标准 TLS、有效证书和 SNI，关闭 uTLS、分片、早期数据和多路复用。条件不符时使用软件。切换只影响新连接，不重启 PassWall。统计为全机累计值，请核对硬件完成增量。')]),
+						inspect
+					]),
+					div('ei-controls',[txMode,txApply]),
+					E('p',{'role':'status'},field('hint','small')),
+					div('ei-policy-state',[field('policy','small'),field('savedPolicy','small')])
 				])
-			]),
-			div('ei-card ei-features',[
-				div('ei-feature-intro',[
-					div('ei-row',[E('h3',{},'加速功能'),E('small',{},'PassWall'),info('ei-core','关于核心检查',
-						'普通 TCP 收发要求同一核心具备发送和接收标记。实际硬件完成量见诊断详情。')]),
-					inspected
-				]),
-				div('ei-marks',Object.entries(features).map(([key,title])=>
-					div('ei-mark',[E('small',{},title),marks[key]=E('b',{},'待检查')]))),
-				inspect
 			]),
 			E('details',{'class':'ei-card ei-details'},[
 				E('summary',{},[E('span',{},'诊断详情'),E('small',{},'TLS · 硬件 · 驱动')]),
