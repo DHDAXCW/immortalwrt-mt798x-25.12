@@ -18,8 +18,20 @@ vm.runInContext(source,ctx);
 function flatten(n){if(!n)return [];if(Array.isArray(n))return n.flatMap(flatten);if(typeof n!=='object')return [];return [n,...flatten(n.children)]}
 const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.children)&&n.children[0]?.textContent===label);assert.equal(rows.length,1,label);return rows[0].children[1]};
 (async()=>{
- const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,vision_mode:'off',vision_saved:'off',vision_stats:{direct_rx:'9007199254740993',direct_tx:'0'},tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42'});
+ const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,mihomo_mode:'off off',mihomo_saved:'off off',mihomo_stats:{vision:{direct_rx:'0',direct_tx:'9007199254740993'}},vision_mode:'off',vision_saved:'off',vision_stats:{direct_rx:'9007199254740993',direct_tx:'0'},tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42'});
  const root=await p;
+ const mi=field(root,'Mihomo 直通');
+ assert.equal(mi.textContent,'0 / '+BigInt('9007199254740993').toLocaleString());
+ const miV=flatten(root).find(n=>n.attrs?.['aria-label']==='OpenClash · Vision');
+ const miT=flatten(root).find(n=>n.attrs?.['aria-label']==='OpenClash · Trojan');
+ const miBtn=flatten(root).find(n=>n.textContent==='应用 OpenClash');
+ assert.equal(miBtn.disabled,true);
+ miV.value='rx';miV.onchange();assert.equal(miBtn.disabled,false);
+ miT.value='both';miT.onchange();assert.equal(miBtn.disabled,true);
+ const check=flatten(root).find(n=>n.textContent==='检查 Mihomo');
+ const checked=check.onclick();const job=pending.shift();assert.equal(job.o.method,'mihomo_core');
+ job.resolve({ok:true,matched:1,total:2,source:'running'});await checked;
+ assert.ok(flatten(root).some(n=>n.textContent.includes('已检出加速标记 1/2')));
  const direct=field(root,'Vision 直通');
  assert.equal(direct.textContent,BigInt('9007199254740993').toLocaleString()+' / 0');
  const select=flatten(root).find(n=>n.attrs?.['aria-label']==='PassWall · Vision 外层 TLS');
@@ -39,6 +51,7 @@ const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.ch
  let p2=callbacks[3]();pending.shift().resolve({});await p2;
  old.resolve({epoch:'a'.repeat(32),mode:'auto',sampled:2001,tx:'800',rx:'400',pending:'0'});
  await late;
+ assert.equal(mi.textContent,"—");assert.equal(miBtn.disabled,true);
  assert.equal(direct.textContent,"—");assert.equal(button.disabled,true);
  for(const n of [rx,dma,full,total,peak])assert.equal(n.textContent,'—');
  p2=callbacks[3]();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:4000,tx:'0',rx:'0',pending:'0',tls_rx_registered:'0',tls_rx_hw:'0',tls_rx_bytes:'0',dma_timeouts:'0',rx_queue_full:'0',enc:'0'});await p2;

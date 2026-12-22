@@ -177,3 +177,46 @@ unshare -Ur python3 "$TEST" "$CORE" --round 2 --repeats 8 > vision-2.csv
 ```
 
 每轮 72 组，覆盖三档策略、三种外层、普通数据和内层 TLS 1.3、单连接与四连接、上传与下载。每条连接双向预热后逐块校验 SHA-256。第二轮反转测试顺序。CSV 为测量窗口增量，接管尝试一般发生在预热期，累计值另写到标准错误。脚本校验普通流量软件回退以及内层 TLS 直通，要求两轮退出码均为零。模拟吞吐不能换算为 BPI-R4 的实机速度。
+
+## r25 · OpenClash 的 Mihomo Meta 核心
+
+配套包 `mihomo-eip197` 适用于普通 filogic 的 BPI-R4 MT7990。源码固定为 MetaCubeX/mihomo v1.19.35，使用独立构建副本中的 MetaCubeX TLS v0.1.9 和 uTLS v1.9.0-alpha.1。Go 模块按上游 go.sum 验证。只在这两个副本中加入 Linux kTLS 接口，不改公共缓存，不改变上游的握手、证书校验或 REALITY 身份验证。
+
+### 构建与启用
+
+在已更新、安装 feeds 的完整源码根目录操作。先备份自己的配置。下例从仓库提供的 MT7990 配置构建。如果要同时编入 PassWall，可将第一行的基础配置替换为已经叠加 PassWall 片段的配置副本。
+
+```sh
+./scripts/kconfig.pl + defconfig/mt7988_mt7990.config defconfig/mt7988_mt7990-openclash.fragment > .config
+make defconfig
+make -j8
+```
+
+- 在 OpenClash 选择 Meta。常规核心为 `/etc/openclash/core/clash_meta`，小闪存模式可能迁移到 `/tmp/etc/openclash/core/clash_meta`。软件包安装到常规路径。保留旧配置升级、在线更新核心、切换 Smart 或 Oix 都可能替换加速版。请备份原核心并核对 `-v` 输出中的 v1.19.35-mtk1。
+- 在 LuCI 的 MTK → EIP-197 → OpenClash · Mihomo 选择「检查 Mihomo」。会同时检查已安装文件和运行中的核心，全都含策略与统计标记才允许启用。检查有 512 个进程、4 个不同文件、总计 192 MiB 和两秒的限制。标记只表明具备功能。
+- 先确认驱动自检通过、硬件优先和相应接口就绪。Trojan 和 Vision 各自可选关闭、仅接收、接收和发送，默认都关闭。点击「应用 OpenClash」后新建连接。gRPC 复用现有 HTTP/2 连接时仍用旧策略。切回软件模式会暂停新接管，重新选择硬件优先后请再次应用。已保存的选择在硬件模式启动时恢复。关闭无需就绪的驱动或兼容核心。
+- 不要关闭证书校验。使用 TCP 直连节点、TLS 1.3 AES-GCM，关闭代理链、附加加密、ECH 和特殊 TLS 包装。WebSocket 使用 HTTP/1.1，关闭 Early Data 和 HTTP Upgrade 伪装。gRPC 需要协商 h2。Vision 使用 VLESS TCP 和 xtls-rprx-vision，支持标准 TLS、uTLS 与 REALITY。
+
+| 路径 | 接收 | 发送 |
+| --- | --- | --- |
+| Trojan TCP | 尝试内核接管 | 接收接管后尝试 |
+| Trojan WS | 在 WebSocket 帧处理前尝试 | Go |
+| Trojan gRPC | HTTP/2 协商后尝试，TCP 与 UDP 分池 | Go |
+| Vision 外层 | PaddingEnd 后用 Go 继续接收至少 16 KiB，排空缓冲再尝试 | 接收接管成功且发送端填充结束后尝试 |
+| Vision 直通 | 保留内层加密，仅计直通字节 | 同左 |
+
+内核须支持本仓库 MTK 专用选项。安装前条件不足或安装失败时保留软件路径。发送失败不重放，接管后遇到当前内核无法处理的 KeyUpdate 会断开连接。纯上传或短连接可能一直使用 Go。
+
+策略文件为 /var/run/mtk-mihomo-mode。计数文件 /var/run/mtk-mihomo-stats 按本次启动跨进程累计，使用独立于 sing-box 的 32 个小端 64 位计数器。需要具备创建和写入该文件权限的核心。TCP、WS、gRPC 和 Vision 分别记录 Go、内核、直通的收发字节及接管失败次数。关闭时仍统计匹配流量。直通计数含内层加密开销，WS 和 gRPC 含传输协议开销。不得把内核字节直接当作 EIP-197 硬件字节。实板验证需同时查看全机 TLS 硬件完成量、错误和回退增量。
+
+### 两轮本机互通与吞吐测试
+
+Linux 主机需要用户命名空间、qemu-aarch64-static、Python 3、OpenSSL、ARM64 加速版 Mihomo 与主机原生 sing-box 1.14.10 测试端。将 CORE 和 PEER 分别设为二者的路径。仅在没有 MTK 私有接口的模拟机使用下列命令。
+
+```sh
+TEST=package/mtk/applications/luci-app-eip197/tests/bench-mihomo-arm64.py
+unshare -Ur python3 "$TEST" "$CORE" "$PEER" --round 1 > mihomo-1.csv &&
+unshare -Ur python3 "$TEST" "$CORE" "$PEER" --round 2 > mihomo-2.csv
+```
+
+每轮独立生成测试证书和本地节点，三种策略各启动一个新核心。第二轮反转策略、传输、内层和方向顺序，Trojan 额外使用 Chrome uTLS 指纹。每轮 108 组，每连接每方向预热后逐块校验 8 MiB 应用数据。单连接、四连接、上传、下载分别测量。窗口不含握手和预热。安装失败通常在预热阶段出现，预热计数输出到标准错误。CPU 秒只统计 Mihomo 对应的 QEMU 进程。测试要求内容校验、分路径计数、服务端处理和退出码均正常。
