@@ -1,4 +1,56 @@
-# BPI-R4 独立 DMA 副本实验
+# BPI-R4 原厂 NPU 协同与独立 DMA 复制
+
+## 标准 25.12 固件可验证的路径
+
+标准 Wi-Fi 7 配置保留一份原厂管理核。常规启动采用 `kmod-npu` 和 ReBB 扩展，CX1 至 CX3 保留原厂入口。r64 把组播接收窗口与 CX0 的一次 ACC6 交换接通。接口编入正常的 `npu.ko`，没有自动测试、自动分流或第二套管理固件。DPDK 监视进程仍是 RX 观察窗口的唯一持有者，Traffic 总账不接收这批测试字节。
+
+| 资源 | 标准固件内的使用 | 独占驱动的冲突 |
+| --- | --- | --- |
+| 管理核、时钟、复位 | 由原厂启动和恢复流程管理 | `src/unicast.c` 自行装载管理核与处理核，停机路径会停 TDMA |
+| 四条 TDMA 接收环 | 原厂消费者管理 CRX 和缓冲归还。RX 扩展在消费者内检查已完成的帧 | 独占固件要重配环和消费者 |
+| 处理核共享区 | 扩展代码从偏移 0xc000 和 0xe000 开始，ACC6 页 0xd000，RX 控制区 0xf400。AP 只在封窗后使用主机副本 | 换装整个处理镜像会丢失原厂入口，即使部分地址不同也无法共用 |
+| 组播出口 | 原有 HNAT 后端可为限定组播临时保留 GDM 和 TDMA 两个出口 | 不能把组播目的映射套到任意单播 |
+| HPDMA | 此版本未获得原厂物理通道授权。标准路径不写 HPDMA | 独占固件每核使用一条物理通道，另有自己管理的完成、错误和停机流程 |
+
+对照 MediaTek `mtk-openwrt-feeds` 的 `fb6356231e2f2422253585cc15a106a3210a39e5`，两份原厂镜像相同。`feed/kernel/mtk_npu/src/hpdma.c` 包含 TOP 和 CLUST DMAEngine 实现，但原厂与本树都没有将它注册进当前驱动。CLUST 实现按处理核指定物理通道，启动还要取共享启动锁。对应锁槽、完成通知和撤销需要匹配的固件契约。R4 的当前设备树没有给这个实现配置 TOP 或 SUB 提供者。即使另一个版本注册了 DMAEngine，仍须先核实物理通道租用、源缓冲寿命、可达范围、并发复位、超时后停机与归还。不能用瞬时空闲或未命名锁槽代替授权。
+
+### 接收与回执
+
+单接收端先验证原厂 WDMA 入站、PPE 绑定、TDMA 与有线接收。双接收端另需独立授权，临时使用已有限定组播路径，一路直接发往 SFP，另一路走原厂 TDMA 和 LAN。RX 扩展在拥有缓冲的任务中逐字校验标记数据。CX0 只收到已结束窗口的有界统计。独立 HPDMA 搬运、自主单播分叉以及两端在满载下无损仍须分别验证。
+
+* r64 的 `DPDK_ASM_TRACE` 只接受代次、令牌、来源和 16 字节挑战。内核从已封存的四行数据取值，核对所有环、方向、长度和不重复的 32 个序号。仅打包非空环，最多四行。无原包指针、用户指定的计数或新 DMA 操作。窗口结束不足 5 秒、未被重新打开且本次固件代次一致才可提交。取得原有邮箱限速许可后先消耗本次窗口。超时、错配、用户回拷失败均不重发。
+* r63 使用 `userspace-relay`，由工具转交同一观察记录。r64 使用 `kernel-sealed`，工具独立重建并逐字节核对内核请求。工具根据独立镜像选择接口，失败不降级。两个方式使用不同的挑战域，挑战绑定本轮接收端、监视窗口和逐环数据。每次核对 ACC6 四个回执字、384 字节结果、时序和五核负载。滚动周期必须恰好增加本次回执周期，轮转或并行请求可能使一次记录无效。
+* 这些校验只检查记录一致性。需要保留独立启动、原厂路径、物理出口和收包证据。没有终端记录、只见 ACK、某环未采到、代次变化或撤销读回失败均不能通过完整验收。
+
+### 隔离板使用
+
+仅限标准 BPI-R4、6.12.122、有独立串口和可用恢复介质的授权隔离板。工具不随运行包安装。把本目录 tools 下的 `verify_cooperation.py`、`verify_account.py`、`cx0_boot.py` 与 `luci-app-dpdk/tools/s07/` 的 `multicast.py`、`sequence.py` 同放在 root 独占目录。下例用 `/tmp/r4kit`。将独立核验的同版 FIT 解包到工作站，按原相对路径准备参考目录，并复制到隔离板 `/tmp/r4ref`。只需要以下文件。
+
+* `etc/openwrt_release`、`etc/modules.d/70-npu-autoload`、`usr/bin/mtk-npu-usage`
+* `lib/modules/6.12.122/npu.ko`
+* `lib/firmware/mediatek/` 下的 `tops-mgmt.img`、`tops-offload.img`、`tops-offload-mirror.img`、`tops-offload-rx.img`
+
+工作站运行第一条，隔离板运行第二条。只读检查不启动监视器，不发起新 CX0 请求，不改转发。需要强制内核直接取数时，在子命令前加 `--require-native`。
+
+    python3 -B verify_cooperation.py --reference-root ./r4ref profile
+    python3 -B /tmp/r4kit/verify_cooperation.py --reference-root /tmp/r4ref inspect --isolated-recovery-board
+
+`sealed_ioctl` 来自参考模块的功能标记。`rx_live` 为空时先核实是否已回退原厂处理镜像。`asm_idle` 必须为真，`admission` 必须为 `confirmed` 才能进入采集。`boot_approval_required` 需要独立确认当前启动和救援条件，按下文 Traffic 规则取得本次启动许可。工具不自动签发或删除故障记录。不要在恢复未完成、过热、通道被占、承载生产流量或无救援时尝试。
+
+监视端需匹配 DPDK r60，LAN 或 WAN 监视器存在新鲜的 1:1 RX 窗口，五核峰值低于 90%，同网桥无 VLAN，已启用组播侦听和 HNAT 记账。先测一台有线接收端。以下地址和 `lab-r4` 仅为隔离网示例，Wi-Fi 发送端使用 192.168.4.3。各端进入工具目录，新建独立工作目录存放每轮日志。接收端启动后把标准错误的完整监听标识交给发送端作为 WIRED。发送开始后通过独立管理面将 stock.jsonl 第一行完整、原子地发布到本轮接收端的 arm-stock.json。监听结束后汇集日志与隔离板上的回执，在工作站复核。
+
+    python3 multicast.py receive wired 192.168.4.5 192.168.4.3 --arm-file arm-stock.json > wired.jsonl
+    ssh -T lab-r4 python3 -B /tmp/r4kit/verify_cooperation.py --reference-root /tmp/r4ref router --isolated-recovery-board 192.168.4.3 /tmp/stock-acc.json --listeners "$WIRED" | python3 multicast.py send --stock 192.168.4.3 stock.jsonl > stock-tx.jsonl
+    python3 verify_cooperation.py --reference-root ./r4ref compare-stock stock-acc.json stock-tx.jsonl wired.jsonl stock.jsonl
+
+单端达标、无其他出口使用者且获准临时分流后，按同样流程换成两台独立终端。发送端依次取得两个全新标识 SFP 和 LAN，独立管理面向两端发布 split.jsonl 第一行。先前的监听者须已退出。
+
+    python3 multicast.py receive sfp 192.168.4.4 192.168.4.3 --arm-file arm-sfp.json > sfp.jsonl
+    python3 multicast.py receive lan 192.168.4.5 192.168.4.3 --arm-file arm-lan.json > lan.jsonl
+    ssh -T lab-r4 python3 -B /tmp/r4kit/verify_cooperation.py --reference-root /tmp/r4ref router --isolated-recovery-board --split 192.168.4.3 /tmp/split-acc.json --listeners "$SFP" "$LAN" | python3 multicast.py send 192.168.4.3 split.jsonl > split-tx.jsonl
+    python3 verify_cooperation.py --reference-root ./r4ref compare split-acc.json split-tx.jsonl sfp.jsonl lan.jsonl split.jsonl
+
+双端工具在退出路径写入 off 并复查本轮释放。异常断线时，内核有 30 秒会话期限。必须读回 `/sys/module/mtkhnat/parameters/wdma_tdma_mcast`，确认 armed、owned、bound、split、restore、error、fault 全为零。异常时停止新测试，保留原始记录。独立核对两端 32 帧序号、内容、顺序、重复、背景流量和原包时延。实板还需另做长时间负载、过载退避、队列阻塞和复位恢复，不能用单次短序列外推。
 
 ## 标准 R4 的原厂回退策略
 

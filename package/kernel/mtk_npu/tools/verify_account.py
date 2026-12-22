@@ -170,12 +170,12 @@ def exchange_window(e):
     return count
 
 
-def check_prefix(e):
+def check_prefix(e, *, concurrent_baseline=False):
     state(e['before'])
     peak=load(e['load_before'])
     phase(e['start'],e['ready'],False)
     hz,base=cycles(e['idle'])
-    check(not base, 'prior rolling cycles')
+    check(concurrent_baseline or not base, 'prior rolling cycles')
     return peak,hz
 
 
@@ -185,7 +185,8 @@ def check_receipt(e, buf, expected, acks, hz, total):
     check(type(text) is str and re.fullmatch('[0-9a-f]{112}', text), 'receipt encoding')
     ver, gen, net, freq, seq, count, a, b, c, tag, sent, done = RECEIPT.unpack(bytes.fromhex(text))
     check(ver == 1 and gen and net == acks and freq == hz and seq == c and
-          tag == 0x36434341 and count == 4, 'receipt identity')
+          tag == 0x36434341 and 1 <= count <= 32 and count == struct.unpack_from('<I',buf)[0],
+          'receipt identity')
     core = e['returned']['cores'][0]
     check(integer(e['issue_ns']) <= sent < done <= integer(e['return_ns']) and
           sent//10**6 <= decimal(core['last_send_ms']) <= decimal(core['last_ack_ms']) <= done//10**6,
@@ -200,14 +201,23 @@ def check_receipt(e, buf, expected, acks, hz, total):
     return dict(driver_generation=gen, sequence=seq, mailbox_ns=done-sent, call_cycles=elapsed)
 
 
-def verify(e, challenge, *, traced=False):
-    buf,expected=vector(challenge)
-    check(integer(e['schema'])==(2 if traced else 1) and ('receipt_hex' in e)==traced and
+def verify(e, challenge, *, traced=False, observation=None):
+    # The ordinary, independently challenged vector keeps the idle baseline
+    # and fixed four rows. An ASM observation is reconstructed from the
+    # separate endpoint report by the caller, never from this receipt.
+    if observation is None:
+        buf,expected=vector(challenge)
+        schema,command= (2,TRACE_COMMAND) if traced else (1,COMMAND)
+    else:
+        check(traced and challenge==observation.challenge,'wrong ASM challenge')
+        buf,expected=observation.vector()
+        schema,command=3,observation.command
+    check(integer(e['schema'])==schema and ('receipt_hex' in e)==traced and
           e['kind'] in ('isolated-r4','host-model') and
-          e['challenge']==challenge and e['files']==FILES and integer(e['ioctl'])==(TRACE_COMMAND if traced else COMMAND) and
+          e['challenge']==challenge and e['files']==FILES and integer(e['ioctl'])==command and
           integer(e['rc'])==0 and 'failure' not in e,'record identity')
     profile=validate_boot(e) if e['kind']=='isolated-r4' else None
-    peak,hz=check_prefix(e)
+    peak,hz=check_prefix(e,concurrent_baseline=observation is not None)
     check(e['request_sha256']==hashlib.sha256(buf[:1732]).hexdigest() and
           e['result_hex']==expected.hex(),'inconsistent ACC6 output')
     acks=exchange_window(e)
@@ -215,6 +225,12 @@ def verify(e, challenge, *, traced=False):
     check(state(e['before'])==state(e['after']),'tunnel registry changed')
     peak=max(peak,load(e['load_after']))
     new_hz,n=cycles(e['measured'])
+    # A live DPDK observer can have prior CX0 work in the rolling window.
+    # Accept only the exact new cycles covered by this transaction's ACK.
+    # Rotation or overlapping exchanges may discard a run, never add credit.
+    if observation is not None:
+        n-=cycles(e['idle'])[1]
+        observation.check_age(e)
     check(hz==new_hz and 0<n<=3*(hz//1000), 'missing or inconsistent measured cycles')
     first,issued,done,last=[integer(e[k]) for k in ('begin_ns','issue_ns','return_ns','finish_ns')]
     check(first<=issued<done<=last and last-first<500_000_000 and
@@ -223,7 +239,7 @@ def verify(e, challenge, *, traced=False):
           'late or incoherent trace')
     receipt = check_receipt(e,buf,expected,acks,hz,n) if traced else {}
     return dict(scope=e['kind'],file_profile=profile,challenge=challenge,semantic_match=True,
-                submitted_rows=4,transport_acks=acks,trm_acks=10,peak_milli=peak,
+                submitted_rows=struct.unpack_from('<I',buf)[0],transport_acks=acks,trm_acks=10,peak_milli=peak,
                 observed_cycles=n,ioctl_ns=done-issued,receipt_origin_authenticated=False,
                 active_image_verified=False,per_call_cycles_verified=traced,**receipt,
                 hardware_fork_verified=False,production_traffic_measured=False)
@@ -484,8 +500,12 @@ def boot_gate():
     return admission
 
 
-def capture(e, *, traced=False):
-    buf,expected=vector(e['challenge'])
+def capture(e, *, traced=False, observation=None):
+    if observation is None:
+        buf,expected=vector(e['challenge'])
+    else:
+        check(traced and e['challenge']==observation.challenge,'bad observation')
+        buf,expected=observation.vector()
     e['boot_before']=boot_profile(e['challenge'])
     admission = boot_gate()
     grant, reason = admission()
@@ -500,6 +520,12 @@ def capture(e, *, traced=False):
         buf.extend(bytes(RECEIPT.size))
     e.update(schema=2 if traced else 1,kind='isolated-r4',ioctl=TRACE_COMMAND if traced else COMMAND,
              request_sha256=hashlib.sha256(buf[:1732]).hexdigest())
+    if observation is not None:
+        e.update(schema=3,ioctl=observation.command)
+        if observation.selector:
+            # Native mode sends only the 28-byte selector. Never let a
+            # caller supply the observed counters to a capable driver.
+            buf=bytearray(observation.selector)+bytearray(len(buf))
     with collector_locks() as stable, open(BASE+'communication','rb') as guard:
         # Cooperating captures only. Other consumers are not paused or killed.
         fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -511,13 +537,15 @@ def capture(e, *, traced=False):
         e['load_before']=measure()
         e['ready']=health()
         e['idle']=read_node(BASE+'mirror-load',256).decode()
-        check_prefix(e)
+        check_prefix(e,concurrent_baseline=observation is not None)
         confirmed()
         with open(BASE+'mirror','rb',buffering=0) as fd:
             confirmed()
             e['issue_ns']=time.monotonic_ns()
             check(e['begin_ns']//10**6<=mailbox(e['start'])<=mailbox(e['ready'])<=e['issue_ns']//10**6
                   and 0<=e['issue_ns']-e['begin_ns']<500_000_000, 'expired before dispatch')
+            if observation is not None:
+                observation.check_age(e)
             try:
                 e['rc']=fcntl.ioctl(fd,e['ioctl'],buf,True)
             except OSError as error:
@@ -533,6 +561,12 @@ def capture(e, *, traced=False):
             e['return_ns']=time.monotonic_ns()
         confirmed()
         e['returned']=health()
+        if observation is not None:
+            original,_=observation.vector()
+            offset=len(observation.selector)
+            check(buf[:offset]==observation.selector and buf[offset:offset+1732]==original[:1732],
+                  'driver observation differs from independent rings')
+            buf=buf[offset:]
         e['result_hex']=buf[1732:2116].hex()
         check(buf[1732:2116]==expected and e['rc']==0,'wrong result')
         check(e['return_ns']-e['begin_ns']<500_000_000,'late response')
@@ -542,6 +576,8 @@ def capture(e, *, traced=False):
             e['receipt_hex'] = buf[2116:].hex()
             hz, total = cycles(e['measured'])
             check(hz == cycles(e['idle'])[0], 'clock changed')
+            if observation is not None:
+                total-=cycles(e['idle'])[1]
             check_receipt(e,buf,expected,acks,hz,total)
         confirmed()
         # Do not issue a second set of five TRM reads on expired evidence.
@@ -553,7 +589,7 @@ def capture(e, *, traced=False):
         e['boot_after']=boot_profile(e['challenge'])
         check(board()==(path,e['files']),'board changed during capture')
         confirmed()
-        verify(e,e['challenge'],traced=traced)
+        verify(e,e['challenge'],traced=traced,observation=observation)
 
 
 if __name__=='__main__':
