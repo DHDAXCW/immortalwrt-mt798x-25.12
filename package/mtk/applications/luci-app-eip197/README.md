@@ -123,3 +123,32 @@ PassWall 未指定 network 时，单独的 TCP 连接池允许两种传输尝试
 ```sh
 make package/feeds/packages/sing-box/compile MTK_TROJAN_WS_RX=n MTK_TROJAN_GRPC_RX=n
 ```
+
+### BPI-R4 MT7990 可选构建配置
+
+普通 filogic 的 BPI-R4 可以在原配置上叠加 PassWall、完整版 sing-box 和 SDK。以下命令在仓库根目录运行，先保存已有的自定义 .config。片段本身不能作为整份设备配置使用。
+
+```sh
+./scripts/feeds update -a
+./scripts/feeds install -a
+./scripts/kconfig.pl + defconfig/mt7988_mt7990.config defconfig/mt7988_mt7990-passwall.fragment > .config
+make defconfig
+make -j8
+```
+
+默认保留软件模式。首次装载驱动仍需在 LuCI 确认。上游 r18 的三条 Trojan 路径已包含在内，使用新版 LuCI 时无需再叠加旧补丁。
+
+### 两轮 ARM64 回环性能模拟
+
+测试使用 Linux、Python 3、OpenSSL、qemu-aarch64-static 和已启用的用户命名空间。以普通用户运行，将 CORE 指向配套 ARM64 可执行文件。测试在临时目录中生成短期证书，使用本机回环和独立的策略文件，不修改主机的路由、内核或服务。
+
+```sh
+CORE=$(pwd)/sing-box
+TEST=package/mtk/applications/luci-app-eip197/tests/bench-passwall-arm64.py
+unshare -Ur python3 "$TEST" "$CORE" --round 1 > round1.csv &&
+unshare -Ur python3 "$TEST" "$CORE" --round 2 > round2.csv
+```
+
+每轮使用新的 sing-box 进程和随机数据。模拟 PassWall 的 direct 转接与默认 WS 头，比较 Go 原生和 EIP 优先。第二轮反转模式、传输和收发顺序。单连接、四连接均先预热，每连接每方向默认传输 24 次 1 MiB，并逐次校验 SHA-256。U 为上传，D 为下载。每轮应正常退出并生成 24 行结果，不能只根据 CSV 行数判断是否通过。
+
+Mbps 为已校验应用数据量除以墙钟时间，包含每次请求的往返和校验开销。p95_ms 来自同路径上独立连接的一字节回显，包含调度延迟。cpu_s_per_GB 按十进制 GB 计算 QEMU 进程消耗的 CPU 秒数，包含代理两端及模拟开销。没有 MT7988 驱动时只能验证策略分支和软件回退，不能从这些数字推断硬件性能。实机仍需核对专用 TX 和 RX 硬件完成量及错误计数。
