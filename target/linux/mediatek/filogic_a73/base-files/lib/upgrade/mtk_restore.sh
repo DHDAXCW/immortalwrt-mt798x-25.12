@@ -309,6 +309,7 @@ r4_upgrade_idle() {
 # must update the internal upper from which a replacement slot is copied.
 r4_config_ready() {
 	local dev
+	[ ! -e /tmp/mtk-nvme-reboot ] || return 1
 	[ -f /tmp/mtk-boot-ready ] && [ -f /tmp/mtk-preinit-ok ] &&
 		r4_upgrade_idle || return 1
 	if [ ! -b /dev/fitrw ]; then

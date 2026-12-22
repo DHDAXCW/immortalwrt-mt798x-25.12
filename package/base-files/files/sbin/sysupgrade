@@ -313,6 +313,12 @@ mtk_backup=
 scratch=
 if [ -f /lib/upgrade/nvme.sh ] && [ "$(board_name)" = bananapi,bpi-r4 ]; then
 	mtk_backup=/sbin/mtk-backup
+	if [ -s /tmp/nvme-device ] && [ -z "$CONF_RESTORE" ]; then
+		nvme_lock || {
+			echo "BPI-R4: NVMe import busy or committed. Check its result before continuing." >&2
+			exit 1
+		}
+	fi
 	[ -z "$CONF_BACKUP" ] || r4_require_source
 	if [ -n "$CONF_BACKUP" ] || [ "$CONF_BACKUP_LIST" = 1 ]; then
 		CONFFILES=$(mktemp /tmp/mtk-list.XXXXXX) || exit 1

@@ -6,6 +6,13 @@ nvme_log() {
 	echo "BPI-R4 NVMe: $*" >&2
 }
 
+# Keep the descriptor open across exec. After a successful import the
+# running slot is obsolete until the next boot.
+nvme_lock() {
+	exec 8>/tmp/.mtk-nvme-lock
+	flock -n 8 && [ ! -e /tmp/mtk-nvme-reboot ]
+}
+
 nvme_id() {
 	# Sort the module tree, including names, links and permissions. Compare
 	# against the immutable image even for two builds with the same uname.
@@ -36,7 +43,7 @@ nvme_id() {
 			[ ! -L "$dir" ] || exit 1
 		done
 		for file in bin/ash bin/mount bin/tar sbin/uci sbin/sysupgrade sbin/mtk-backup \
-			usr/libexec/mtk-archive usr/libexec/tar-gnu lib/upgrade/platform.sh \
+			usr/libexec/mtk-archive usr/libexec/mtk-nvme-commit usr/libexec/tar-gnu lib/upgrade/platform.sh \
 			lib/upgrade/tar.sh usr/lib/libjson-c.so* usr/lib/libblkid*.so* \
 			usr/lib/libz.so* usr/lib/libacl.so* usr/lib/libattr.so*; do
 			[ -e "$file" ] || [ -L "$file" ] || continue
@@ -70,15 +77,27 @@ nvme_copy() (
 	# The internal upper is mounted by mount_root but has not yet been
 	# pivoted. Merge it with the new squashfs without copying live mounts.
 	set -o pipefail
-	local source="$1" dest="$2" before after
+	local source="$1" dest="$2"
 	mkdir "$source" || return 1
 	mount -t overlay -o ro,lowerdir=/tmp/overlay/upper:/ overlay "$source" || return 1
 	trap 'umount "$source"; rmdir "$source"' EXIT
 	[ "$(nvme_id "$source")" = "$identity" ] || return 1
+	nvme_clone "$source" "$dest"
+)
+
+nvme_clone() (
+	set -o pipefail
+	local source="$1" dest="$2" before after
 	# Extract into a fresh directory. A failed or interrupted copy never
 	# modifies an earlier root or any files at the top of the partition.
+	# Raw overlay uppers also need trusted.overlay.* attributes.
+	if [ "$3" = upper ]; then
+		set -- '--xattrs-include=*'
+	else
+		set --
+	fi
 	tar --numeric-owner --one-file-system --xattrs --acls -C "$source" -cf - . |
-		tar --numeric-owner --xattrs --acls -C "$dest" -xpf - || return 1
+		tar --numeric-owner --xattrs "$@" --acls -C "$dest" -xpf - || return 1
 	sync || return 1
 	before=$(tar --numeric-owner --one-file-system --format=gnu --sort=name -C "$source" -cf - . | sha256sum) &&
 		after=$(tar --numeric-owner --one-file-system --format=gnu --sort=name -C "$dest" -cf - . | sha256sum) &&
@@ -99,6 +118,28 @@ nvme_state_path() {
 		state="$old"
 	fi
 	echo "$state"
+}
+
+# The two-field format remains the normal case. Only an interruption of
+# a manual restore can leave a pair. The old and new directories existed
+# simultaneously on the same filesystem when the pair was made.
+nvme_read_state() {
+	local before other after extra inode
+	[ -f "$1" ] && [ ! -L "$1" ] &&
+		read -r active slot before other after extra < "$1" || return 1
+	echo "$slot" | grep -Eq '^\.(nvme|r4)-root\.[A-Za-z0-9]{6}$' || return 1
+	[ -n "$before" ] || return 0
+	case "$before:$after" in *[!0-9:]*|*:*:*|*:) return 1 ;; esac
+	[ -z "$extra" ] && [ "$before" != "$after" ] && [ "$other" != "$slot" ] &&
+		echo "$other" | grep -Eq '^\.nvme-root\.[A-Za-z0-9]{6}$' &&
+		[ -d "$2/upper" ] && [ ! -L "$2/upper" ] || return 1
+	inode=$(ls -di "$2/upper" | awk 'NR == 1 {print $1}') || return 1
+	[ -n "$inode" ] || return 1
+	case "$inode" in
+		"$before") ;;
+		"$after") slot="$other" ;;
+		*) return 1 ;;
+	esac
 }
 
 nvme_select() (
@@ -123,9 +164,7 @@ nvme_select() (
 	[ "${#digest}" = 64 ] || return 1
 	state=$(nvme_state_path /tmp/overlay) || return 1
 	if [ -f "$state" ]; then
-		read -r active slot < "$state" || return 1
-		[ "$active" = "$uuid-$digest" ] &&
-			echo "$slot" | grep -Eq '^\.(nvme|r4)-root\.[A-Za-z0-9]{6}$' || return 1
+		nvme_read_state "$state" /tmp/overlay && [ "$active" = "$uuid-$digest" ] || return 1
 	fi
 
 	mkdir -p "$disk" || return 1
