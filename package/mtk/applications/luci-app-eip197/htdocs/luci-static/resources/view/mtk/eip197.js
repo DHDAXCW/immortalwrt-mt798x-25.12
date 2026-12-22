@@ -329,7 +329,7 @@ return view.extend({
 			}
 		};
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r22'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r23'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
 				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','“已保存”来自配置文件，“当前”来自驱动回读。先选择模式，再点应用。硬件就绪只表示通过自检，有吞吐需要同一代次的两个有效样本。软件模式下仍可能有其他硬件请求。速率不含 IPsec。')])
@@ -396,6 +396,11 @@ return view.extend({
 			return latest ? latest[1]>0 || latest[2]>0 : null;
 		}
 		function controls() {
+			// After fallback the live selection can differ from the next boot.
+			// A missing preference alone must not make a control actionable.
+			const saved=current?.saved;
+			const modeChanged=known(modeLabels,saved?.mode) && mode.value!==saved.mode;
+			const policyChanged=known(txLabels,saved?.tx_mode) && txMode.value!==saved.tx_mode;
 			const kernel=['ktls','eip'].includes(txMode.value);
 			const hw=current?.tls_registered==='1' && current.mode==='auto' && current.state==='ready';
 			const why=!current?'':kernel && !isCounter(current.tx_sw)?'未检测到 kTLS，请检查 kmod-tls。':
@@ -410,10 +415,10 @@ return view.extend({
 				'';
 			cells.hint.textContent=writable ? why : '';
 			txMode.disabled=busy || !writable || !current?.tx_mode;
-			txApply.disabled=txMode.disabled || (!txSelected && txMode.value===current?.tx_mode) ||
+			txApply.disabled=txMode.disabled || (!txSelected && !policyChanged && txMode.value===current?.tx_mode) ||
 				(kernel && !isCounter(current?.tx_sw)) || (txMode.value==='eip' && !hw);
 			mode.disabled=busy || !writable || !current || (current.loaded && !current.mode);
-			apply.disabled=mode.disabled || (!selected && mode.value===(current?.mode||'cpu') && !current?.interrupted) ||
+			apply.disabled=mode.disabled || (!selected && !modeChanged && mode.value===(current?.mode||'cpu') && !current?.interrupted) ||
 				(mode.value==='auto' && !!current?.block) ||
 				(mode.value==='auto' && current.loaded && current.state!=='ready');
 			apply.textContent=busy?'处理中…':!writable?'只读':current && !current.loaded && mode.value==='auto'?'加载并启用':'应用模式';
@@ -514,6 +519,8 @@ return view.extend({
 					if (d.tx!==s.tx || d.rx!==s.rx) rateMissing('同一采样时间的计数不一致');
 					return;
 				}
+				// A regular sample can beat the one-shot first-paint poll.
+				clearTimeout(warm);
 				s.sampled=d.sampled;
 				lastSample={epoch:s.epoch,sampled:d.sampled};
 				s.tx=d.tx; s.rx=d.rx; s.pending=d.pending;
@@ -576,6 +583,7 @@ return view.extend({
 		}
 		async function refresh() {
 			if (busy || reading || document.hidden || (mounted && !root.isConnected)) return;
+			clearTimeout(warm);
 			reading=true;
 			revision++;
 			const id=generation, start=performance.now();
