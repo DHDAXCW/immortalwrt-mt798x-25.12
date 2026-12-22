@@ -427,6 +427,27 @@ static int sh_live(u32 mask)
 	return nonce && nonce == rd(SH_TEST) && sh_enabled(mask);
 }
 
+/* Detect accidental changes between the verified source copy and
+ * consumption. Bind the exact byte count to the existing slot check
+ * word. This is not authentication. Retain the independent byte-for-byte
+ * check of TDMA RX against TX in sh_trip(). */
+static u32 sh_check(u32 buf, u32 len, u32 id, u32 seq, u32 q, u32 phase)
+{
+	/* Non-overlapping fields for q < 9, phase < 3, len <= 1536. */
+	u32 h = (id + ~seq) ^ ((q * 3u + phase) << 11 | len);
+
+	for (u32 i = 0; i < len; i += 4) {
+		u32 v = sh_load(buf + i);
+
+		if (len - i < 4)
+			v &= (1u << (8 * (len - i))) - 1;
+		/* A rotation alone repeats after 32 words and misses
+		 * transposed DMA beats 128 bytes apart. */
+		h = (((h << 5) | (h >> 27)) ^ v) * 16777619u;
+	}
+	return h;
+}
+
 static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d,
 		    u32 addr, u32 len, const struct sh_grant *hdr,
 		    const struct sh_host *host)
@@ -506,7 +527,7 @@ static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d,
 	wr(slot + 8, len);
 	phase = rd(SH_PAUSED);
 	wr(slot + 16, phase);
-	wr(slot + 12, ~(head ^ q->id ^ len ^ phase));
+	wr(slot + 12, sh_check(tx, len, x->start_id, head, q->id, phase));
 	memw();
 	if (!sh_live(x->mask) || !session_matches(x->start_id, x->start_id)) {
 		sh_wipe(tx, size);
@@ -689,7 +710,7 @@ static u32 sh_poll(struct sh_reader *x, struct sh_queue *q)
 	return 0;
 }
 
-static __attribute__((noinline)) u32 sh_read_loop(u32 r, u32 mask, u32 id)
+static inline __attribute__((always_inline)) u32 sh_read_loop(u32 r, u32 mask, u32 id)
 {
 	struct sh_reader x;
 	u32 paused = 0;
@@ -972,10 +993,21 @@ static void sh_seen(struct sh_out *o, u32 q, u32 len, u32 ring, u32 phase)
 	}
 }
 
+static int sh_pending(struct sh_out *o, u32 r, u32 done, u32 q, u32 len, u32 phase, u32 check)
+{
+	u32 slot = SH_QUEUE(r, done), used = rd(PRODUCED(r)) - done;
+
+	memw();
+	return used && used <= SH_SLOTS && rd(RETIRED(r)) == done &&
+	       rd(slot) == done && rd(slot + 4) == q && rd(slot + 8) == len &&
+	       rd(slot + 12) == check && rd(slot + 16) == phase &&
+	       sh_live(o->mask) && session_matches(o->start_id, o->start_id);
+}
+
 static u32 sh_consume(struct sh_out *o, u32 r)
 {
 	u32 done = o->done[r], slot = SH_QUEUE(r, done), q, len, ret, ring, phase;
-	u32 used = rd(PRODUCED(r)) - done;
+	u32 used = rd(PRODUCED(r)) - done, check;
 
 	if (!used)
 		return 0;
@@ -983,16 +1015,25 @@ static u32 sh_consume(struct sh_out *o, u32 r)
 	q = rd(slot + 4);
 	len = rd(slot + 8);
 	phase = rd(slot + 16);
-	if (used > SH_SLOTS || rd(slot) != done || q < r * 3 || q >= r * 3 + 3 ||
-	    !(o->mask & (1u << q)) || phase > 2 || rd(slot + 12) != ~(done ^ q ^ len ^ phase))
+	if (used > SH_SLOTS || q < r * 3 || q >= r * 3 + 3 ||
+	    !(o->mask & (1u << q)) || phase > 2 || len < 14 || len > BUFSZ)
+		return INVALID_DESC;
+	check = sh_check(SH_TX(r, done), len, o->start_id, done, q, phase);
+	if (!sh_pending(o, r, done, q, len, phase, check))
 		return INVALID_DESC;
 	ret = sh_trip(o, r, len, &ring);
 	if (ret)
 		return ret;
+	/* No positive receipt for an overwritten or revoked publication. */
+	if (sh_check(SH_WORK(3), len, o->start_id, done, q, phase) != check ||
+	    !sh_pending(o, r, done, q, len, phase, check))
+		return STALE;
 	sh_seen(o, q, len, ring, phase);
 	sh_wipe(SH_WORK(3), (len + 15) & ~15u);
 	sh_wipe(SH_TX(r, done), (len + 15) & ~15u);
 	memw();
+	if (!sh_pending(o, r, done, q, len, phase, check))
+		return STALE;
 	wr(RETIRED(r), ++o->done[r]);
 	return 0;
 }
