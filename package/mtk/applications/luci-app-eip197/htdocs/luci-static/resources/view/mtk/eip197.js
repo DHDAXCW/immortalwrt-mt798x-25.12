@@ -9,6 +9,9 @@ const getStatus = rpc.declare({ object:'luci.eip197', method:'status', params:['
 const inspectCore = rpc.declare({ object:'luci.eip197', method:'core', reject:true, nobatch:true });
 const applyMode = rpc.declare({ object:'luci.eip197', method:'apply', params:['mode','load'], reject:true, nobatch:true });
 const setTx = rpc.declare({ object:'luci.eip197', method:'tx', params:['mode'], reject:true, nobatch:true });
+const setVision = rpc.declare({ object:'luci.eip197', method:'vision', params:['mode'], reject:true, nobatch:true });
+const visionLabels = {off:'关闭外层加速',rx:'仅接收',both:'接收和发送'};
+const visionRows = {go:'Go 外层',kernel:'kTLS 外层',direct:'Vision 直通',fail:'接管失败次数'};
 const txLabels = {native:'Go 原生',batch:'Go 批量发送',ktls:'kTLS TX',eip:'EIP-197 优先'};
 const messages = {
 	core:'无法确认 sing-box 支持 MTK 加速策略。请检查运行中的核心，或选择 Go 原生。',
@@ -181,7 +184,9 @@ return view.extend({
 			sessions.hidden=!!reason || !hasSessions;
 			diagnosticNote.textContent=reason || '增量取相邻两次采样之差。各组计数不可相加，— 表示缺测。';
 		}
-		let txSelected=false;
+		let txSelected=false, visionSelected=false;
+		const visionMode=E('select',{'aria-label':'PassWall · Vision 外层 TLS'},Object.entries(visionLabels).map(([value,name])=>E('option',{value},name)));
+		const visionApply=E('button',{type:'button',disabled:true},'应用 Vision');
 		const txMode=E('select',{'aria-label':'PassWall · Trojan 加速'},Object.entries(txLabels).map(([value,name])=>E('option',{value},name)));
 		txMode.selectedIndex=-1;
 		const txApply=E('button',{type:'button',disabled:true},'应用策略');
@@ -309,7 +314,8 @@ return view.extend({
 					mark.className=n===r.total?'ei-found':'ei-missing';
 				}
 				const source=r.source==='running'?'运行中核心':'已安装文件 · 未运行';
-				lastCheck=source+' · '+stamp();
+				const vision=Number.isInteger(r.vision) && r.vision>=0 && r.vision<=r.total?' · Vision '+r.vision+'/'+r.total:'';
+				lastCheck=source+vision+' · '+stamp();
 				inspected.textContent=lastCheck;
 				error='';
 			} catch (_) {
@@ -329,7 +335,7 @@ return view.extend({
 			}
 		};
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r23'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r24'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
 				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','“已保存”来自配置文件，“当前”来自驱动回读。先选择模式，再点应用。硬件就绪只表示通过自检，有吞吐需要同一代次的两个有效样本。软件模式下仍可能有其他硬件请求。速率不含 IPsec。')])
@@ -355,6 +361,15 @@ return view.extend({
 					div('ei-controls',[txMode,txApply]),
 					E('p',{'role':'status'},field('hint','small')),
 					div('ei-policy-state',[field('policy','small'),field('savedPolicy','small')])
+				]),
+				div('ei-setting ei-tx',[
+					div('ei-title',[E('h3',{},'PassWall · Vision 外层 TLS'),
+						info('ei-vision','关于 Vision 统计','配套 sing-box 的 VLESS Vision TCP 连接在填充结束后尝试接管 TLS 1.3 AES-GCM。接收成功后才尝试发送。直通保留内层加密，不经过外层 kTLS。计数从填充结束后开始，按本次启动累计。内核可能由软件处理，请另查硬件完成增量。切换仅影响新连接。')]),
+					div('ei-controls',[visionMode,visionApply]),
+					E('p',{'role':'status'},field('visionHint','small')),
+					field('visionState','small'),
+					E('small',{},'累计字节 · 下载 / 上传'),
+					...Object.entries(visionRows).map(([key,name])=>div('ei-row ei-vision-row',[E('span',{},name),field('vision_'+key,'small')]))
 				])
 			]),
 			E('details',{'class':'ei-card ei-details'},[
@@ -414,6 +429,14 @@ return view.extend({
 				['batch','ktls'].includes(txMode.value)?'PassWall 使用 direct 转接时，此策略沿用 Go。如需尝试硬件加速，请选 EIP-197 优先。':
 				'';
 			cells.hint.textContent=writable ? why : '';
+			const vrx=current?.mode==='auto' && current.state==='ready' && current.tls_rx_registered==='1';
+			const vready=vrx && (visionMode.value!=='both' || hw);
+			visionMode.disabled=busy || !writable || !known(visionLabels,current?.vision_mode);
+			visionApply.disabled=visionMode.disabled || !known(visionLabels,visionMode.value) ||
+				(visionMode.value!=='off' && !vready) ||
+				(!visionSelected && visionMode.value===current?.vision_mode && visionMode.value===current?.vision_saved);
+			cells.visionHint.textContent=!current?'':visionMode.value!=='off' && !vready?
+				'请先启用硬件优先并确认对应的 kTLS 接口已注册。':'';
 			txMode.disabled=busy || !writable || !current?.tx_mode;
 			txApply.disabled=txMode.disabled || (!txSelected && !policyChanged && txMode.value===current?.tx_mode) ||
 				(kernel && !isCounter(current?.tx_sw)) || (txMode.value==='eip' && !hw);
@@ -557,6 +580,13 @@ return view.extend({
 			cells.tlsRxDelta.textContent=tlsCompletions(current,s,'tls_rx_');
 			s.tlsSampled=s.sampled;
 			current=s;
+			if (!visionSelected) visionMode.value=known(visionLabels,s.vision_mode)?s.vision_mode:'';
+			const label=v=>known(visionLabels,v)?visionLabels[v]:'—';
+			cells.visionState.textContent='当前 · '+label(s.vision_mode)+'　已保存 · '+label(s.vision_saved);
+			for (const key of Object.keys(visionRows)) {
+				const values=['rx','tx'].map(d=>count(s.vision_stats?.[key+'_'+d]));
+				cells['vision_'+key].textContent=values.join(' / ');
+			}
 			if (!txSelected) txMode.value=s.tx_mode||'';
 			cells.policy.textContent=s.policy_valid===true && s.tx_mode?'策略文件 · '+txLabels[s.tx_mode]:
 				s.policy_valid===false?'未读到有效策略':'策略文件 · —';
@@ -609,6 +639,18 @@ return view.extend({
 			} catch(e) { ui.addNotification(null,E('p',{},e.message),'error'); }
 			finally { busy=false; reading=false; await refresh(); controls(); }
 		}
+		visionMode.onchange=()=>{ visionSelected=true; controls(); };
+		visionApply.onclick=async()=>{
+			if (visionApply.disabled || busy) return;
+			busy=true; generation++; controls();
+			try {
+				const result=await setVision(visionMode.value);
+				if (!result.ok) throw new Error(result.error==='core'?'请检查运行中和已安装的 sing-box 是否支持 Vision 加速。':
+					messages[result.error]||'Vision 策略切换失败');
+				visionSelected=false;
+			} catch(e) { ui.addNotification(null,E('p',{},e.message),'error'); }
+			finally { busy=false; reading=false; await refresh(); controls(); }
+		};
 		txMode.onchange=()=>{ txSelected=true; controls(); };
 		txApply.onclick=async()=>{
 			if(txApply.disabled || busy) return;

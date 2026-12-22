@@ -152,3 +152,28 @@ unshare -Ur python3 "$TEST" "$CORE" --round 2 > round2.csv
 每轮使用新的 sing-box 进程和随机数据。模拟 PassWall 的 direct 转接与默认 WS 头，比较 Go 原生和 EIP 优先。第二轮反转模式、传输和收发顺序。单连接、四连接均先预热，每连接每方向默认传输 24 次 1 MiB，并逐次校验 SHA-256。U 为上传，D 为下载。每轮应正常退出并生成 24 行结果，不能只根据 CSV 行数判断是否通过。
 
 Mbps 为已校验应用数据量除以墙钟时间，包含每次请求的往返和校验开销。p95_ms 来自同路径上独立连接的一字节回显，包含调度延迟。cpu_s_per_GB 按十进制 GB 计算 QEMU 进程消耗的 CPU 秒数，包含代理两端及模拟开销。没有 MT7988 驱动时只能验证策略分支和软件回退，不能从这些数字推断硬件性能。实机仍需核对专用 TX 和 RX 硬件完成量及错误计数。
+
+## r24 · PassWall 的 VLESS Vision
+
+普通 filogic BPI-R4 的 PassWall 配置默认编入 Vision 支持，运行时默认关闭外层加速。
+仅适配本仓库的完整版 sing-box 1.14.10 和锁定的 sing-vmess 版本。构建时在软件包目录内创建私有副本，保留共享 Go 缓存原样。
+可用 `MTK_VISION=n` 关闭编译选项。OpenClash 使用的 Mihomo 和 Xray 均未接入本补丁。
+
+1. 在 PassWall 选择 sing-box、VLESS、TCP、`xtls-rprx-vision`。使用已验证的标准 TLS、uTLS 或 REALITY，保持证书或 REALITY 身份验证。允许无转接或实际出口为 direct。关闭复用、传输封装、手动 kTLS、分片、伪装和 ECH。
+2. 在 LuCI 的 MTK → EIP-197 查看「检查核心」返回的 Vision 标记数量。硬件优先通过自检后，在「PassWall · Vision 外层 TLS」选择「仅接收」或「接收和发送」。每次应用只影响新连接。切至软件模式会暂停新接管，保留已保存选择。恢复硬件优先后需重新应用 Vision，或在硬件模式启动时恢复。
+3. 观察新连接。只有收到 PaddingEnd、用 Go 继续接收至少 16 KiB、缓冲区排空并匹配 TLS 1.3 AES-GCM，才尝试使用配套内核的接收接口。发送需要先成功接管接收，在本方向填充结束后的下一次外层写入尝试。纯上传或短连接可能始终由 Go 处理。安装失败时保留该方向的软件路径。接管后的错误不重发，遇到当前内核不支持的 KeyUpdate 将断开。
+4. PaddingDirect 后转入直通的方向只统计原始流量，继续保留内层 TLS。HTTPS 大流量主要增长直通计数属于正常情况。可用独立的普通 TCP 长连接验证外层路径。恢复时选择「关闭外层加速」并新建连接。
+
+计数位于 /var/run/mtk-vision-stats，由具备权限的核心在首次匹配连接时建立，按本次启动跨进程累加。仅统计填充结束后的数据，下载和上传分别显示 Go、kTLS、直通字节及内核接管失败次数。直通字节含内层 TLS 开销。关闭外层加速仍统计匹配的连接。缺测显示破折号。内核字节可能包含软件处理，需在板上对照全机 TLS 专用硬件完成量和错误计数，不能据此计算硬件命中率。
+
+### 复现 Vision 模拟
+
+在没有 MTK 私有接口的 Linux 主机运行，沿用上面的 CORE 设置。测试端、证书、REALITY 握手目标和策略文件均在本机临时环境内。
+
+```sh
+TEST=package/mtk/applications/luci-app-eip197/tests/bench-vision-arm64.py
+unshare -Ur python3 "$TEST" "$CORE" --round 1 --repeats 8 > vision-1.csv &&
+unshare -Ur python3 "$TEST" "$CORE" --round 2 --repeats 8 > vision-2.csv
+```
+
+每轮 72 组，覆盖三档策略、三种外层、普通数据和内层 TLS 1.3、单连接与四连接、上传与下载。每条连接双向预热后逐块校验 SHA-256。第二轮反转测试顺序。CSV 为测量窗口增量，接管尝试一般发生在预热期，累计值另写到标准错误。脚本校验普通流量软件回退以及内层 TLS 直通，要求两轮退出码均为零。模拟吞吐不能换算为 BPI-R4 的实机速度。

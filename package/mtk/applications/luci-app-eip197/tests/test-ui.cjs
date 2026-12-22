@@ -18,8 +18,15 @@ vm.runInContext(source,ctx);
 function flatten(n){if(!n)return [];if(Array.isArray(n))return n.flatMap(flatten);if(typeof n!=='object')return [];return [n,...flatten(n.children)]}
 const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.children)&&n.children[0]?.textContent===label);assert.equal(rows.length,1,label);return rows[0].children[1]};
 (async()=>{
- const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42'});
+ const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,vision_mode:'off',vision_saved:'off',vision_stats:{direct_rx:'9007199254740993',direct_tx:'0'},tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42'});
  const root=await p;
+ const direct=field(root,'Vision 直通');
+ assert.equal(direct.textContent,BigInt('9007199254740993').toLocaleString()+' / 0');
+ const select=flatten(root).find(n=>n.attrs?.['aria-label']==='PassWall · Vision 外层 TLS');
+ const button=flatten(root).find(n=>n.textContent==='应用 Vision');
+ assert.equal(select.value,'off');assert.equal(button.disabled,true);
+ select.value='rx';select.onchange();assert.equal(button.disabled,false);
+ select.value='both';select.onchange();assert.equal(button.disabled,true);
  const rx=field(root,'硬件解密字节');assert.equal(rx.textContent,BigInt('9007199254740993').toLocaleString());
  const dma=field(root,'DMA 超时'), full=field(root,'RX 队列满'), total=field(root,'加密成功');
  assert.equal(dma.textContent,'1');assert.equal(full.textContent,'2');assert.equal(total.textContent,'42');
@@ -32,6 +39,7 @@ const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.ch
  let p2=callbacks[3]();pending.shift().resolve({});await p2;
  old.resolve({epoch:'a'.repeat(32),mode:'auto',sampled:2001,tx:'800',rx:'400',pending:'0'});
  await late;
+ assert.equal(direct.textContent,"—");assert.equal(button.disabled,true);
  for(const n of [rx,dma,full,total,peak])assert.equal(n.textContent,'—');
  p2=callbacks[3]();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:4000,tx:'0',rx:'0',pending:'0',tls_rx_registered:'0',tls_rx_hw:'0',tls_rx_bytes:'0',dma_timeouts:'0',rx_queue_full:'0',enc:'0'});await p2;
  for(const n of [rx,dma,full,total])assert.equal(n.textContent,'0');

@@ -20,7 +20,12 @@ MODULE = '/lib/modules/' + os.uname().release + '/crypto-eip-inline.ko'
 POLICY = '/var/run/mtk-trojan-tx'
 TLS_STAT = '/proc/net/tls_stat'
 TX_MODES = ('native', 'batch', 'ktls', 'eip')
-METHODS = {'core': {}, 'tx': {'mode': ''}, 'status': {'history': False}, 'apply': {'mode': '', 'load': False}}
+VISION_POLICY = '/var/run/mtk-vision-mode'
+VISION_STATS = '/var/run/mtk-vision-stats'
+VISION_MODES = ('off', 'rx', 'both')
+VISION_FIELDS = 'go_rx go_tx kernel_rx kernel_tx direct_rx direct_tx fail_rx fail_tx'.split()
+VISION_MARKER = b'MTK-Vision/1'
+METHODS = {'vision': {'mode': ''}, 'core': {}, 'tx': {'mode': ''}, 'status': {'history': False}, 'apply': {'mode': '', 'load': False}}
 FIRMWARE = {
     'firmware_eip207_ifpp.bin': 'b7eb80a457997fb0a99772a97515f2d79e41898deaed1a2467544ec620794fa0',
     'firmware_eip207_ipue.bin': '4ee08782f2f5c92eb40ed5d4b7ad3f2a5bae8b1ee913de52d12e9d1465d66e52',
@@ -231,7 +236,8 @@ def save(key, value):
     # Never commit unrelated pending edits from a concurrent UCI session.
     if uci('changes', 'eip197'):
         raise BlockingIOError
-    if uci('get', 'eip197.main.' + key) != value:
+    previous = vision_preference() if key == 'vision' else uci('get', 'eip197.main.' + key)
+    if previous != value:
         uci('set', 'eip197.main.' + key + '=' + value)
         try:
             uci('commit', 'eip197')
@@ -397,12 +403,14 @@ def check_core():
                 raise OverflowError
             # Keep r19's tcp (policy + TX) for older pages. A TX marker in
             # one executable and RX in another must never make a pair.
+            vision_hits = 0
             hits = dict(tcp=0, tcp_duplex=0, ws=0, grpc=0)
             for identity, path in images.items():
                 with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
                     if core_identity(os.fstat(f.fileno())) != identity:
                         return dict(ok=False, error='changed')
-                    absent = missing_markers(f, identity[2], CORE_RX, deadline)
+                    absent = missing_markers(f, identity[2], (*CORE_RX, VISION_MARKER), deadline)
+                    vision_hits += VISION_MARKER not in absent
                     tx_ok = not any(m in absent for m in CORE_TX)
                     hits['tcp'] += tx_ok
                     for marker, key in CORE_RX.items():
@@ -415,7 +423,7 @@ def check_core():
                 return dict(ok=False, error='changed')
             if time.monotonic() >= deadline:
                 raise TimeoutError
-            return dict(ok=True, source=source, total=len(images), hits=hits)
+            return dict(ok=True, source=source, total=len(images), hits=hits, vision=vision_hits)
     except BlockingIOError:
         return dict(ok=False, error='busy')
     except TimeoutError:
@@ -460,15 +468,63 @@ def tx(mode, boot=False, missing=None):
     return ''
 
 
-def publish(mode):
+def vision_preference(committed=False):
+    import subprocess
+    try:
+        if committed:
+            value = subprocess.check_output(['/sbin/uci', '-q', 'get', '/etc/config/eip197.main.vision'],
+                                            timeout=.5).decode().strip()
+        else:
+            value = uci('get', 'eip197.main.vision')
+        return value if value in VISION_MODES else None
+    except subprocess.CalledProcessError:
+        return 'off'  # Upgrades may have no Vision option yet.
+
+
+def vision_mode():
+    raw = read(VISION_POLICY, 16)
+    return next((m for m in VISION_MODES if raw == (m + '\n').encode()), 'off')
+
+
+def vision_stats():
+    raw = read(VISION_STATS, 64)
+    if len(raw) != 64:
+        return {}
+    return {key: str(int.from_bytes(raw[i*8:i*8+8], 'little')) for i, key in enumerate(VISION_FIELDS)}
+
+
+def vision(mode, boot=False):
+    if mode not in VISION_MODES:
+        return 'invalid'
+    if mode != 'off':
+        state = status()
+        if state.get('mode') != 'auto' or state.get('state') != 'ready' or not state.get('epoch') or (
+                state.get('tls_rx_registered') != '1' or (mode == 'both' and state.get('tls_registered') != '1')):
+            return 'health'
+        core = check_core()
+        if not core.get('ok') or core.get('vision') != core['total']:
+            return 'core'
+    previous = vision_mode()
+    publish(mode, VISION_POLICY)
+    if not boot:
+        try:
+            save('vision', mode)
+        except Exception:
+            publish(previous, VISION_POLICY)
+            raise
+    return ''
+
+
+def publish(mode, path=None):
+    path = path or POLICY
     # Publish exactly one complete policy, readable by an unprivileged client.
-    tmp = POLICY + '.' + str(os.getpid())
+    tmp = path + '.' + str(os.getpid())
     with open(tmp, 'x') as f:
         try:
             os.fchmod(f.fileno(), 0o644)
             f.write(mode + '\n')
             f.flush()
-            os.replace(tmp, POLICY)
+            os.replace(tmp, path)
         finally:
             if os.path.lexists(tmp):
                 os.unlink(tmp)
@@ -482,7 +538,12 @@ def restore():
     if policy == 'eip' and (error or mode != 'auto'):
         return error
     tx_error = tx(policy, boot=True)
-    return error or tx_error
+    vision_error = ''
+    if not error and mode == 'auto':
+        selected = vision_preference()
+        if selected != 'off':
+            vision_error = vision(selected, boot=True)
+    return error or tx_error or vision_error
 
 
 def run_locked(action, data, missing=None):
@@ -490,6 +551,8 @@ def run_locked(action, data, missing=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == 'restore':
             return restore()
+        if action == 'vision':
+            return vision(data['mode']) if set(data) == {'mode'} else 'invalid'
         if action == 'tx':
             if set(data) != {'mode'} or data['mode'] not in TX_MODES:
                 return 'invalid'
@@ -498,7 +561,17 @@ def run_locked(action, data, missing=None):
             return 'invalid'
         if data['load'] and data['mode'] != 'auto':
             return 'invalid'
-        error = apply(data['mode'], data['load'])
+        # Suspend new Vision handoffs when the driver is switched to CPU.
+        previous = vision_mode()
+        suspend = data['mode'] == 'cpu' and previous != 'off'
+        if suspend:
+            publish('off', VISION_POLICY)
+        error = 'io'
+        try:
+            error = apply(data['mode'], data['load'])
+        finally:
+            if suspend and error:
+                publish(previous, VISION_POLICY)
         if not error:
             clear_guard()
         return error
@@ -562,6 +635,13 @@ def diagnostic_status(include_history):
         if read(PARAM + 'prefer_hw') != expected or sampler_epoch() != result['epoch']:
             return dict(ok=False, error='changed')
         result['history'] = rows
+    import subprocess
+    result['vision_mode'] = vision_mode()
+    result['vision_stats'] = vision_stats()
+    try:
+        result['vision_saved'] = vision_preference(committed=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        result['vision_saved'] = None
     result['saved'] = saved
     result['core_present'] = present
     result['sample_age_ms'] = time.monotonic_ns() // 1000000 - result['sampled']
@@ -580,7 +660,7 @@ def main():
             args = {}
         return diagnostic_status(isinstance(args, dict) and args.get('history') is True)
     import subprocess
-    if sys.argv[1:] not in (['call', 'apply'], ['call', 'tx']):
+    if sys.argv[1:] not in (['call', 'apply'], ['call', 'tx'], ['call', 'vision']):
         return dict(ok=False, error='invalid')
     try:
         data = json.loads(sys.stdin.buffer.readline(1024))

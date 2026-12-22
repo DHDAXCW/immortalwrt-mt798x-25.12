@@ -122,3 +122,5 @@
 .ei-core-dialog .ei-core-line b{font-weight:600}
 .ei-core-dialog .ei-found{color:#15906c}
 .ei-core-dialog .ei-missing{color:#c27527}
+.ei-page .ei-vision-row{justify-content:space-between;flex-wrap:wrap;gap:2px 10px;margin-top:6px}
+.ei-page .ei-vision-row small{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
