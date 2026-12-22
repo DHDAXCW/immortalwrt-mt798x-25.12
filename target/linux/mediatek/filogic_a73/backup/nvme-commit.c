@@ -27,13 +27,13 @@
  * name (even with a reused inode) is insufficient. Neither mark by itself
  * authorizes removal. Only the replacement can consume the capability.
  */
-#define RETIRE "trusted.r4.retire.v1"
-#define REPLACED "trusted.r4.replaced.v1"
+#define RETIRE "trusted.r4.retire.v2"
+#define REPLACED "trusted.r4.replaced.v2"
 #define DIR_FLAGS (O_DIRECTORY | O_RDONLY | O_NOFOLLOW)
 struct ticket {
 	uint64_t from, to;
 	unsigned char nonce[16];
-	char key[102], old[20], next[20];
+	char key[102], old[20], next[20], config[65];
 };
 
 static int slot_name(const char *s)
@@ -49,15 +49,16 @@ static int slot_name(const char *s)
 }
 
 static int mark(int newfd, const struct stat *root, const struct stat *next,
-		const char *key, const char *from, const char *to)
+		const char *key, const char *from, const char *to, const char *config)
 {
 	struct ticket t = { .from = root->st_ino, .to = next->st_ino };
 
 	if (!slot_name(from) || !slot_name(to) || !strcmp(from, to) ||
-	    strlen(key) != sizeof(t.key) - 1 ||
+	    strlen(key) != sizeof(t.key) - 1 || strlen(config) != sizeof(t.config) - 1 ||
 	    getrandom(t.nonce, sizeof(t.nonce), GRND_NONBLOCK) != sizeof(t.nonce))
 		return -1;
 	strcpy(t.key, key);
+	strcpy(t.config, config);
 	strcpy(t.old, from);
 	strcpy(t.next, to);
 	if (setxattr("/", REPLACED, &t, sizeof(t), 0))
@@ -135,7 +136,23 @@ static int prune(int fd, dev_t dev, unsigned depth)
 	return rc;
 }
 
-static int retire(const char *key, const char *slot, const char *dev)
+/* Only newly restored roots have this attribute. Old roots and devices
+ * without trusted attributes must still boot, without auto-removal. */
+static int pending(const char *path)
+{
+	struct ticket t;
+	struct stat st;
+	ssize_t n = lgetxattr(path, RETIRE, &t, sizeof(t));
+
+	if (n < 0 && (errno == ENODATA || errno == ENOTSUP))
+		return 0;
+	if (n != sizeof(t) || lstat(path, &st) || !S_ISDIR(st.st_mode) ||
+	    st.st_ino != t.to || t.config[64] || strspn(t.config, "0123456789abcdef") != 64)
+		return 1;
+	return puts(t.config) < 0 || fflush(stdout);
+}
+
+static int retire(const char *key, const char *slot, const char *dev, const char *config)
 {
 	struct ticket t, proof;
 	struct stat live, disk, st;
@@ -157,7 +174,8 @@ static int retire(const char *key, const char *slot, const char *dev)
 	/* No retries on a later unrelated boot, even if an old name reappears. */
 	rootfd = open("/", DIR_FLAGS);
 	if (rootfd < 0 || fremovexattr(rootfd, RETIRE) || syncfs(rootfd) ||
-	    in_use(t.old) || unshare(CLONE_NEWNS) ||
+	    strncmp(t.config, config, sizeof(t.config)) || in_use(t.old) ||
+	    unshare(CLONE_NEWNS) ||
 	    mount(NULL, "/", NULL, MS_PRIVATE | MS_REC, NULL) || !mkdtemp(path))
 		return 1;
 	if (mount(dev, path, "ext4", MS_NOATIME, NULL))
@@ -204,9 +222,11 @@ int main(int argc, char **argv)
 	char pair[256], final[160];
 	int disk, fit, len;
 
-	if (argc == 5 && !strcmp(argv[1], "retire"))
-		return retire(argv[2], argv[3], argv[4]);
-	if (argc != 6 || (strcmp(argv[1], "../.nvme-root") &&
+	if (argc == 3 && !strcmp(argv[1], "pending"))
+		return pending(argv[2]);
+	if (argc == 6 && !strcmp(argv[1], "retire"))
+		return retire(argv[2], argv[3], argv[4], argv[5]);
+	if (argc != 7 || (strcmp(argv[1], "../.nvme-root") &&
 	    strcmp(argv[1], "../.r4-nvme-root")))
 		return 1;
 
@@ -229,7 +249,7 @@ int main(int argc, char **argv)
 	if (len < 0 || (size_t)len >= sizeof(final))
 		return 1;
 	/* Failure to arm cleanup must not prevent a safe restore. */
-	if (mark(disk, &root, &candidate, argv[2], argv[3], argv[4]))
+	if (mark(disk, &root, &candidate, argv[2], argv[3], argv[4], argv[6]))
 		fprintf(stderr, "BPI-R4: cannot mark replacement, retaining previous NVMe root\n");
 	if (record("pair", pair) || record("final", final) ||
 	    syncfs(disk) || syncfs(fit) || rename("pair", argv[1]) || syncfs(fit))

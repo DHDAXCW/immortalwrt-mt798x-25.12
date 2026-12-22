@@ -276,7 +276,7 @@ r4_root() {
 	local active slot id
 	if r4_persistent || r4_persistent ubifs; then
 		# A failed external pivot must not acknowledge the disk trial.
-		rm -f /tmp/nvme-candidate /tmp/nvme-trial /tmp/nvme-device /tmp/nvme-backing
+		rm -f /tmp/nvme-candidate /tmp/nvme-trial /tmp/nvme-device /tmp/nvme-backing /tmp/nvme-restore
 		return $?
 	fi
 	[ ! -e /tmp/mtk-pending ] && [ -s /tmp/nvme-device ] &&
@@ -400,6 +400,10 @@ r4_done() {
 	elif [ -b /dev/fitrw ]; then
 		R4_DONE_STAGE=idle-journal
 		r4_journal idle || return 1
+	fi
+	if [ -f /tmp/nvme-trial ] && [ -f /tmp/nvme-restore ]; then
+		R4_DONE_STAGE=nvme-restore-verification
+		r4_check_config "" || return 1
 	fi
 	R4_DONE_STAGE=mount-root-done
 	sync && r4_mount_done && sync || {

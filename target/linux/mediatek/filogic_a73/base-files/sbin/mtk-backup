@@ -53,8 +53,10 @@ apply|restore)
 			echo "pending ${job##*.}"
 			exit 0
 		fi
-		if [ -z "$MTK_PRIVATE" ]; then
-			nvme_lock || die "另一项备份、恢复或升级正在进行，或上次恢复待重启。"
+	fi
+	if [ -z "$MTK_PRIVATE" ]; then
+		nvme_lock || die "另一项备份、恢复或升级正在进行，或上次恢复待重启。"
+		if [ -s /tmp/nvme-device ]; then
 			# Namespace teardown also releases mounts after a killed worker.
 			export MTK_PRIVATE=1
 			exec unshare -m --propagation private /sbin/mtk-backup "$op" "$2"
@@ -157,7 +159,7 @@ nvme_space() {
 }
 
 restore_nvme() {
-	local dev id uuid identity active slot state backing internal rc
+	local dev id uuid identity active slot state backing internal config rc
 	. /lib/upgrade/mtk_restore.sh
 	[ ! -e /tmp/nvme-candidate ] &&
 		[ ! -e /tmp/mtk-restored ] && backing=$(nvme_backing) &&
@@ -225,10 +227,11 @@ restore_nvme() {
 
 	# Even if killed immediately after the exchange, this boot must not
 	# export or upgrade from the now superseded live slot.
+	config=$(nvme_config_digest "$dest") || die "无法确认新根的启动配置，原系统保留。"
 	touch /tmp/mtk-nvme-reboot || die "无法记录待重启状态。"
 	publishing=1
 	rc=0
-	(cd "$stage" && /usr/libexec/mtk-nvme-commit "../${state##*/}" "$active" "$slot" "${dest##*/}" "$dest") || rc=$?
+	(cd "$stage" && /usr/libexec/mtk-nvme-commit "../${state##*/}" "$active" "$slot" "${dest##*/}" "$dest" "$config") || rc=$?
 	case "$rc" in
 		0) ;;
 		1) publishing=; rm -f /tmp/mtk-nvme-reboot; die "无法提交内置配置，原系统保留。" ;;

@@ -16,7 +16,12 @@ boot() {
 	# Never turn an optional cleanup failure into a failed boot.
 	(
 		. /lib/upgrade/nvme.sh
-		nvme_lock && /usr/libexec/mtk-nvme-commit retire "$active" "$slot" "$dev"
+		nvme_lock || exit 1
+		local config=
+		if [ -f /tmp/nvme-restore ]; then
+			config=$(nvme_config_digest /) || config=
+		fi
+		/usr/libexec/mtk-nvme-commit retire "$active" "$slot" "$dev" "$config"
 	) || echo "BPI-R4: previous NVMe root cleanup not confirmed" >&2
 	return 0
 }

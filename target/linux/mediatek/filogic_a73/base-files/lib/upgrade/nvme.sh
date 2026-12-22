@@ -6,12 +6,29 @@ nvme_log() {
 	echo "BPI-R4 NVMe: $*" >&2
 }
 
-# Keep the descriptor open across exec. After a successful import the
-# running slot is obsolete until the next boot.
+# Serialize export, upgrade and restore on both internal and external
+# roots. A running NVMe slot is obsolete after a committed import.
 nvme_lock() {
 	exec 8>/tmp/.mtk-nvme-lock
-	flock -n 8 && [ ! -e /tmp/mtk-nvme-reboot ]
+	flock -n 8 && [ ! -e /tmp/mtk-nvme-reboot ] && [ ! -e /tmp/.mtk-restore ]
 }
+
+# Bind the first activation to the configuration read back at import.
+# Never use this as a permanent constraint on later user edits.
+nvme_config_digest() (
+	local file sum
+	set -o pipefail
+	cd "$1" && [ -d etc/config ] && [ ! -L etc ] && [ ! -L etc/config ] || exit 1
+	set -- etc/config/network etc/config/system
+	if [ -e etc/config/fstab ] || [ -L etc/config/fstab ]; then
+		set -- "$@" etc/config/fstab
+	fi
+	for file in "$@"; do
+		[ -f "$file" ] && [ ! -L "$file" ] || exit 1
+	done
+	sum=$(sha256sum "$@" | sha256sum) || exit 1
+	echo "${sum%% *}"
+)
 
 nvme_id() {
 	# Sort the module tree, including names, links and permissions. Compare
@@ -181,7 +198,7 @@ nvme_volume() {
 
 nvme_select() (
 	set -o pipefail
-	local dev="$1" uuid="$2" target="$3" state backing
+	local dev="$1" uuid="$2" target="$3" state backing expected
 	local disk=/tmp/extroot/disk identity active slot digest actual trial
 	[ "$(cat /tmp/sysinfo/board_name)" = bananapi,bpi-r4 ] &&
 		[ "$target" = /tmp/extroot/mnt ] && [ -b "$dev" ] &&
@@ -234,6 +251,16 @@ nvme_select() (
 		nvme_log "previous boot not acknowledged, staying internal"
 		return 1
 	}
+	# Do this before pivot, while the verified internal copy is still
+	# available and before any service can legitimately rewrite UCI.
+	expected=$(/usr/libexec/mtk-nvme-commit pending "$disk/$slot") || return 1
+	if [ -n "$expected" ]; then
+		actual=$(nvme_config_digest "$disk/$slot") && [ "$actual" = "$expected" ] || {
+			nvme_log "restored configuration changed, keeping internal root"
+			return 1
+		}
+		touch /tmp/nvme-restore || return 1
+	fi
 	echo "$uuid-$digest $slot" > "$trial" && sync || return 1
 	mount --bind "$disk/$slot" "$target" || return 1
 	if [ -f "$state.pending" ]; then

@@ -313,9 +313,10 @@ mtk_backup=
 scratch=
 if [ -f /lib/upgrade/nvme.sh ] && [ "$(board_name)" = bananapi,bpi-r4 ]; then
 	mtk_backup=/sbin/mtk-backup
-	if [ -s /tmp/nvme-device ] && [ -z "$CONF_RESTORE" ]; then
+	# -r delegates to mtk-backup which acquires the same lock itself.
+	if [ -z "$CONF_RESTORE" ]; then
 		nvme_lock || {
-			echo "BPI-R4: NVMe import busy or committed. Check its result before continuing." >&2
+			echo "BPI-R4: configuration operation pending. Check its result before continuing." >&2
 			exit 1
 		}
 	fi
