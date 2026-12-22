@@ -4,10 +4,11 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=mihomo-eip197
 PKG_VERSION:=1.19.35
 PKG_RELEASE:=1
-PKG_SOURCE:=mihomo-$(PKG_VERSION).tar.gz
+PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/MetaCubeX/mihomo/tar.gz/refs/tags/v$(PKG_VERSION)?
 PKG_HASH:=e12ba99db5c0d551c32d1701e86e06827942c2e87e675570cdcffacc08fa5647
-PKG_BUILD_DIR:=$(BUILD_DIR)/mihomo-$(PKG_VERSION)
+# The stock feed also builds mihomo at this version, from a different archive.
+PKG_UNPACK = $(TAR) -xzf $(DL_DIR)/$(PKG_SOURCE) --strip-components=1 -C $(PKG_BUILD_DIR)
 PKG_LICENSE:=GPL-3.0-only
 PKG_LICENSE_FILES:=LICENSE
 PKG_BUILD_DEPENDS:=golang/host
