@@ -313,6 +313,10 @@ mtk_backup=
 scratch=
 if [ -f /lib/upgrade/nvme.sh ] && [ "$(board_name)" = bananapi,bpi-r4 ]; then
 	mtk_backup=/sbin/mtk-backup
+	if [ "$SAVE_CONFIG" = 0 ] && [ -n "$CONF_IMAGE" ]; then
+		echo "BPI-R4: -n and -f select conflicting restore modes" >&2
+		exit 1
+	fi
 	# -r delegates to mtk-backup which acquires the same lock itself.
 	if [ -z "$CONF_RESTORE" ]; then
 		nvme_lock || {
