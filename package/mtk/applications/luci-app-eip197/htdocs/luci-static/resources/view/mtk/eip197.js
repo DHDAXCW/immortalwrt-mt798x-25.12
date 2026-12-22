@@ -148,12 +148,39 @@ return view.extend({
 		mode.selectedIndex=-1;
 		const apply = E('button',{type:'button',disabled:true},'应用模式');
 		const note = E('p',{'role':'status'});
-		const metrics = (name,pairs)=>div('ei-diagnostic',[
-			E('h3',{},name), ...pairs.map(([title,key])=>{
-				labels[key]=name+' · '+title;
-				return div('ei-row',[E('span',{},title),field(key)]);
-			})
+		const diagnosticCounts = [];
+		function metrics(name,counters,extra=[]) {
+			for (const [,key] of counters) diagnosticCounts.push(key);
+			return div('ei-diagnostic',[
+				E('h3',{},name), ...extra.concat(counters).map(([title,key])=>{
+					labels[key]=name+' · '+title;
+					return div('ei-row',[E('span',{},title),field(key)]);
+				})
+			]);
+		}
+		function tlsMetrics(name,prefix,delta,bytes) {
+			return metrics(name,[
+				['硬件完成记录',prefix+'hw'],['软件完成记录',prefix+'cpu'],[bytes,prefix+'bytes']
+			],[
+				['接口状态',prefix+'registered'],['增量 · 硬件 / 软件',delta]
+			]);
+		}
+		const diagnostics=div('ei-diagnostics',[
+			tlsMetrics('TLS 1.3 · 上传','tls_','tlsDelta','硬件加密字节'),
+			tlsMetrics('TLS 1.3 · 下载','tls_rx_','tlsRxDelta','硬件解密字节'),
+			metrics('硬件与回退',[
+				['加密成功','enc'],['解密成功','dec'],['自动回退','fallback'],
+				['DMA 超时','dma_timeouts'],['RX 队列满','rx_queue_full']
+			])
 		]);
+		labels.sessions='系统 kTLS 会话累计 · TX / RX';
+		const sessions=div('ei-row ei-sessions',[E('span',{},labels.sessions),field('sessions')]);
+		const diagnosticNote=E('p');
+		function showDiagnostics(reason,hasSessions=false) {
+			diagnostics.hidden=!!reason;
+			sessions.hidden=!!reason || !hasSessions;
+			diagnosticNote.textContent=reason || '增量取相邻两次采样之差。各组计数不可相加，— 表示缺测。';
+		}
 		let txSelected=false;
 		const txMode=E('select',{'aria-label':'PassWall · Trojan 加速'},Object.entries(txLabels).map(([value,name])=>E('option',{value},name)));
 		txMode.selectedIndex=-1;
@@ -302,7 +329,7 @@ return view.extend({
 			}
 		};
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r21'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r22'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
 				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','“已保存”来自配置文件，“当前”来自驱动回读。先选择模式，再点应用。硬件就绪只表示通过自检，有吞吐需要同一代次的两个有效样本。软件模式下仍可能有其他硬件请求。速率不含 IPsec。')])
@@ -331,15 +358,8 @@ return view.extend({
 				])
 			]),
 			E('details',{'class':'ei-card ei-details'},[
-				E('summary',{},[E('span',{},'诊断详情'),E('small',{},'TLS · 硬件 · 驱动')]),
-				E('p',{'class':'ei-explain'},'0 表示实际读数为零，— 表示缺测。专用 TLS 增量为全机相邻两次状态采样间完成的记录数，其余计数为累计值。接口注册不代表有流量。自动回退已计入软件成功，专用 TLS 和硬件请求不能相加。页面无法确认某条连接实际使用的路径。'),
-				div('ei-diagnostics',[
-					metrics('TLS 1.3 · 专用 TX（上传）',[['系统 kTLS 会话累计 · TX / RX','sessions'],['TX 接口注册','tls_registered'],['全机增量 · 硬件 / 软件','tlsDelta'],['硬件完成记录','tls_hw'],['硬件字节','tls_bytes'],['软件完成记录','tls_cpu'],['队列繁忙次数','tls_busy']]),
-					metrics('TLS 1.3 · 专用 RX（下载）',[['RX 接口注册','tls_rx_registered'],['全机增量 · 硬件 / 软件','tlsRxDelta'],['硬件完成记录','tls_rx_hw'],['硬件解密字节','tls_rx_bytes'],['软件完成记录','tls_rx_cpu'],['队列繁忙次数','tls_rx_busy'],['同步调用次数','tls_rx_inline'],['认证失败','tls_rx_bad']]),
-					metrics('队列诊断',[['DMA 超时','dma_timeouts'],['隔离次数','quarantines'],['RX 队列满','rx_queue_full']]),
-					metrics('硬件请求 · Lookaside',[['有效载荷 · 字节','bytes'],['加密成功','enc'],['解密成功','dec'],['处理中 / 排队','pending'],['队列拒绝','rejected'],['认证失败','bad'],['引擎故障','faults']]),
-					metrics('受管回退与驱动',[['软件成功（含回退）','software'],['其中自动回退 · 累计','fallback'],['软件认证失败','cpu_bad'],['软件错误','cpu_errors'],['专用环 1','health'],['AF_ALG 模块','af'],['IPsec SA · 有效 / 待更新','sa']])
-				])
+				E('summary',{},[E('span',{},'诊断详情'),E('small',{},'全机统计')]),
+				diagnostics, div('ei-diagnostic-foot',[sessions,diagnosticNote])
 			])
 		]);
 		function clearRates(reason) {
@@ -438,7 +458,8 @@ return view.extend({
 			const summary=[cells.actual.textContent,cells.applied.textContent,cells.policy.textContent,
 				cells.savedMode.textContent,cells.savedPolicy.textContent];
 			for (const key of Object.keys(labels))
-				if (cells[key].textContent!=='—') summary.push(labels[key]+'　'+cells[key].textContent);
+				if (!diagnostics.hidden && !(key==='sessions' && sessions.hidden) && cells[key].textContent!=='—')
+					summary.push(labels[key]+'　'+cells[key].textContent);
 			lastGood={epoch:s.epoch,when,text:summary.filter(Boolean).join('\n'),
 				rate:cells.encrypt.textContent==='—'?null:rateText(when)};
 		}
@@ -451,6 +472,7 @@ return view.extend({
 			cells.actual.className='ei-pill ei-warn';
 			cells.fresh.textContent=reason;
 			clearRates('当前速率缺测');
+			showDiagnostics('诊断数据暂不可用，等待刷新。');
 			note.textContent='状态不可用，稍后自动重试。';
 			showSnapshot();
 			controls();
@@ -495,7 +517,6 @@ return view.extend({
 				s.sampled=d.sampled;
 				lastSample={epoch:s.epoch,sampled:d.sampled};
 				s.tx=d.tx; s.rx=d.rx; s.pending=d.pending;
-				cells.pending.textContent=count(s.pending);
 				rateStart=start;
 				badge(s,draw(s));
 				const when=stamp();
@@ -541,14 +562,14 @@ return view.extend({
 			badge(s,draw(s));
 			delete s.history;
 			cells.applied.textContent=s.mode?'当前 · '+modeLabels[s.mode]:s.loaded?'当前 · —':'驱动未加载';
-			cells.health.textContent=states[state];
-			cells.af.textContent=typeof s.af==='boolean'?(s.af?'已加载':'未检测到'):'—';
-			cells.sa.textContent=driver && s.sa_valid===true &&
-				[s.sa,s.stale].every(isTime)?s.sa+' / '+s.stale:'—';
 			for (const key of ['tls_registered','tls_rx_registered'])
 				cells[key].textContent=!driver?'—':s[key]==='1'?'已注册':s[key]==='0'?'未注册':'—';
-			for (const k of ['tls_rx_hw','tls_rx_bytes','tls_rx_cpu','tls_rx_busy','tls_rx_inline','tls_rx_bad','dma_timeouts','quarantines','rx_queue_full','tls_hw','tls_bytes','tls_cpu','tls_busy','bytes','enc','dec','pending','bad','faults','rejected','software','fallback','cpu_bad','cpu_errors'])
-				cells[k].textContent=driver?count(s[k]):'—';
+			for (const key of diagnosticCounts)
+				cells[key].textContent=driver?count(s[key]):'—';
+			showDiagnostics(!s.loaded?'驱动未加载，暂无硬件诊断数据。':
+				!driver?'无法确认驱动代次，等待重新采样。':
+				diagnosticCounts.some(key=>isCounter(s[key]))?'':'暂未读到硬件计数。',
+				isCounter(s.tx_sw) || isCounter(s.rx_sw));
 			controls();
 			record(s);
 			checkAge();

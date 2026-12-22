@@ -66,15 +66,30 @@
 .ei-page .ei-details>summary::-webkit-details-marker{display:none}
 .ei-page .ei-details>summary:after{content:'›';margin-left:auto;color:var(--muted);font-size:20px;line-height:1;transform:rotate(90deg)}
 .ei-page .ei-details[open]>summary:after{transform:rotate(-90deg)}
-.ei-page .ei-diagnostics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;border-top:1px solid var(--line);padding:16px 20px}
-.ei-page .ei-diagnostic h3{margin-bottom:7px}
-.ei-page .ei-diagnostic .ei-row{border-top:1px solid var(--line);padding:6px 0;font-size:12px}
-.ei-page .ei-diagnostic .ei-row>span{color:var(--muted)}
-.ei-page .ei-diagnostic .ei-row>b{text-align:right}
+.ei-page .ei-details[open]>summary{border-bottom:1px solid var(--line)}
+.ei-page .ei-details [hidden]{display:none!important}
+.ei-page .ei-diagnostics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:16px 0}
+.ei-page .ei-diagnostic{padding:0 18px}
+.ei-page .ei-diagnostic+.ei-diagnostic{border-inline-start:1px solid var(--line)}
+.ei-page .ei-diagnostic h3{font-size:14px;margin-bottom:7px;display:flex;align-items:center;gap:8px}
+.ei-page .ei-diagnostic h3::before{content:"";width:3px;height:13px;border-radius:2px;background:var(--muted)}
+.ei-page .ei-diagnostic:first-child h3::before{background:var(--blue)}
+.ei-page .ei-diagnostic:nth-child(2) h3::before{background:var(--green)}
+.ei-page .ei-details .ei-row{flex-wrap:wrap;gap:2px 10px}
+.ei-page .ei-details .ei-row>b{margin-inline-start:auto;text-align:right;font-weight:600}
+.ei-page .ei-diagnostic .ei-row{padding:5px 0;font-size:13px}
+.ei-page .ei-diagnostic .ei-row:last-child{padding-bottom:0}
+.ei-page .ei-diagnostic .ei-row>span{color:var(--muted);flex:none}
+.ei-page .ei-diagnostic-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 16px;padding:10px 18px;background:var(--field);color:var(--muted);font-size:12px;border-radius:0 0 14px 14px}
+.ei-page .ei-sessions b{color:var(--ink)}
 .ei-page :is(summary,button,select):focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 @container ei (max-width:750px){
 	.ei-page>.ei-card{grid-column:1/-1}
-	.ei-page .ei-diagnostics{grid-template-columns:minmax(0,1fr)}
+	.ei-page .ei-diagnostics{grid-template-columns:minmax(0,1fr);padding:0 14px}
+	.ei-page .ei-diagnostic{padding:12px 0}
+	.ei-page .ei-diagnostic+.ei-diagnostic{border-inline-start:0;border-top:1px solid var(--line)}
+	.ei-page .ei-diagnostic .ei-row{padding:3px 0}
+	.ei-page .ei-details>summary,.ei-page .ei-diagnostic-foot{padding-inline:14px}
 }
 @container ei (max-width:390px){
 	.ei-page :is(.ei-card:not(.ei-details),.ei-overview){padding:13px}
@@ -96,7 +111,6 @@
 
 .ei-page .ei-meta{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;margin-top:10px}
 .ei-page .ei-setting>small{display:block;margin-top:6px}
-.ei-page .ei-explain{margin:0 20px 8px;color:var(--muted);font-size:12px}
 .ei-page .ei-snapshot{margin-top:10px;font-size:12px;color:var(--muted)}
 .ei-page .ei-snapshot>summary{color:var(--warn)}
 .ei-page .ei-snapshot>div{white-space:pre-line;max-height:15rem;overflow:auto}
