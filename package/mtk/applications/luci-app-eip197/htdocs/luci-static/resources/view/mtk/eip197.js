@@ -11,6 +11,8 @@ const applyMode = rpc.declare({ object:'luci.eip197', method:'apply', params:['m
 const setTx = rpc.declare({ object:'luci.eip197', method:'tx', params:['mode'], reject:true, nobatch:true });
 const setMihomo = rpc.declare({ object:'luci.eip197', method:'mihomo', params:['mode'], reject:true, nobatch:true });
 const checkMihomo = rpc.declare({ object:'luci.eip197', method:'mihomo_core', reject:true, nobatch:true });
+const setXray = rpc.declare({ object:'luci.eip197', method:'xray', params:['mode'], reject:true, nobatch:true });
+const checkXray = rpc.declare({ object:'luci.eip197', method:'xray_core', reject:true, nobatch:true });
 const miLabels = {off:'关闭',rx:'仅接收',both:'接收和发送'};
 const miKinds = {tcp:'Trojan TCP',ws:'Trojan WS',grpc:'Trojan gRPC',vision:'VLESS Vision'};
 const miValid = value=>typeof value==='string' && value.split(' ').length===2 && value.split(' ').every(v=>known(miLabels,v));
@@ -21,6 +23,7 @@ const visionRows = {go:'Go 外层',kernel:'kTLS 外层',direct:'Vision 直通',f
 const txLabels = {native:'Go 原生',batch:'Go 批量发送',ktls:'kTLS TX',eip:'EIP-197 优先'};
 const messages = {
 	mihomo_core:'未确认配套的 Mihomo 核心。请检查运行版本和 OpenClash 核心文件。',
+	xray_core:'未确认配套的 Xray 核心。请检查运行版本和 PassWall 核心文件。',
 	core:'无法确认 sing-box 支持 MTK 加速策略。请检查运行中的核心，或选择 Go 原生。',
 	tls:'系统未提供 kTLS TX，请检查 kmod-tls。',
 	board:'仅支持 MT7988A', device:'未找到 EIP-197 设备节点', occupied:'硬件已被其他驱动占用',
@@ -191,12 +194,6 @@ return view.extend({
 			sessions.hidden=!!reason || !hasSessions;
 			diagnosticNote.textContent=reason || '增量取相邻两次采样之差。各组计数不可相加，— 表示缺测。';
 		}
-		let miSelected=false, miRequest=0;
-		const miSelect=name=>E('select',{'aria-label':'OpenClash · '+name},Object.entries(miLabels).map(([value,title])=>E('option',{value},title)));
-		const miTrojan=miSelect('Trojan'), miVision=miSelect('Vision');
-		const miValue=()=>miTrojan.value+' '+miVision.value;
-		const miApply=E('button',{type:'button',disabled:true},'应用 OpenClash');
-		const miCheck=E('button',{type:'button'},'检查 Mihomo');
 		let txSelected=false, visionSelected=false;
 		const visionMode=E('select',{'aria-label':'PassWall · Vision 外层 TLS'},Object.entries(visionLabels).map(([value,name])=>E('option',{value},name)));
 		const visionApply=E('button',{type:'button',disabled:true},'应用 Vision');
@@ -275,7 +272,7 @@ return view.extend({
 			div('ei-core-line',[E('span',{},title),marks[key]=E('b',{},'—')])));
 		let coreRequest=0, lastCheck='';
 		function cancelCheck() {
-			miRequest++; miCheck.disabled=false;
+			panels.forEach(p=>p.cancel());
 			coreRequest++;
 			if (inspect.disabled) {
 				inspect.disabled=false;
@@ -348,23 +345,87 @@ return view.extend({
 				}
 			}
 		};
-		miCheck.onclick=async()=>{
-			if (miCheck.disabled || document.hidden || !root.isConnected) return;
-			const id=++miRequest;
-			miCheck.disabled=true;
-			cells.miCheck.textContent='正在核对核心文件…';
-			try {
-				const r=await bounded(checkMihomo(),4000);
-				if (id!==miRequest || document.hidden || !root.isConnected) return;
-				cells.miCheck.textContent=r?.ok && Number.isInteger(r.total) && r.total>0 && r.total<=4 &&
-					Number.isInteger(r.matched) && r.matched>=0 && r.matched<=r.total?
-					stamp()+' · 已检出加速标记 '+r.matched+'/'+r.total+(r.source==='running'?'（含运行中核心）':'（已安装文件）'):
-					r?.error==='absent'?'未找到 Mihomo 核心':'核心检查未完成，请重试';
-			} catch (_) { if (id===miRequest) cells.miCheck.textContent='核心检查失败'; }
-			finally { if (id===miRequest) miCheck.disabled=false; }
-		};
+		function corePanel(key, name, app, title, check, set) {
+			const local={};
+			const field=(id,tag)=>local[id]=cells[key+'_'+id]=E(tag,{},'—');
+			let miSelected=false, miRequest=0;
+			const miSelect=name=>E('select',{'aria-label':app+' · '+name},Object.entries(miLabels).map(([value,title])=>E('option',{value},title)));
+			const miTrojan=miSelect('Trojan'), miVision=miSelect('Vision');
+			const miValue=()=>miTrojan.value+' '+miVision.value;
+			const miApply=E('button',{type:'button',disabled:true},'应用 '+app);
+			const miCheck=E('button',{type:'button'},'检查 '+name);
+			miCheck.onclick=async()=>{
+				if (miCheck.disabled || document.hidden || !root.isConnected) return;
+				const id=++miRequest;
+				miCheck.disabled=true;
+				local.miCheck.textContent='正在核对核心文件…';
+				try {
+					const r=await bounded(check(),4000);
+					if (id!==miRequest || document.hidden || !root.isConnected) return;
+					local.miCheck.textContent=r?.ok && Number.isInteger(r.total) && r.total>0 && r.total<=4 &&
+						Number.isInteger(r.matched) && r.matched>=0 && r.matched<=r.total?
+						stamp()+' · 已检出加速标记 '+r.matched+'/'+r.total+(r.source==='running'?'（含运行中核心）':'（已安装文件）'):
+						r?.error==='absent'?'未找到 '+name+' 核心':'核心检查未完成，请重试';
+				} catch (_) { if (id===miRequest) local.miCheck.textContent='核心检查失败'; }
+				finally { if (id===miRequest) miCheck.disabled=false; }
+			};
+			miTrojan.onchange=miVision.onchange=()=>{ miSelected=true; controls(); };
+			miApply.onclick=async()=>{
+				if (miApply.disabled || busy) return;
+				busy=true; generation++; controls();
+				try {
+					const result=await set(miValue());
+					if (!result.ok) throw new Error(messages[result.error]||app+' 策略切换失败');
+					miSelected=false;
+				} catch(e) { ui.addNotification(null,E('p',{},e.message),'error'); }
+				finally { busy=false; reading=false; await refresh(); controls(); }
+			};
+			function update(s) {
+				if (!miSelected) [miTrojan.value,miVision.value]=miValid(s[key+'_mode'])?s[key+'_mode'].split(' '):['',''];
+				local.miState.textContent='Trojan / Vision　当前 · '+miLabel(s[key+'_mode'])+'　已保存 · '+miLabel(s[key+'_saved']);
+				const pair=(kind,metric)=>['rx','tx'].map(d=>count(s[key+'_stats']?.[kind]?.[metric+'_'+d])).join(' / ');
+				local.miDirect.textContent=pair('vision','direct');
+				for (const kind of Object.keys(miKinds))
+					for (const k of ['go','kernel','fail']) local['mi_'+kind+'_'+k].textContent=pair(kind,k);
+			}
+			function enable(vrx,hw) {
+				const miReady=miValue()==='off off' || (vrx && (!miValue().includes('both') || hw));
+				miTrojan.disabled=miVision.disabled=busy || !writable || !miValid(current?.[key+'_mode']);
+				miApply.disabled=miTrojan.disabled || !miValid(miValue()) || !miReady ||
+					(!miSelected && miValue()===current?.[key+'_mode'] && miValue()===current?.[key+'_saved']);
+				local.miHint.textContent=current && !miReady?'请先启用硬件优先并检查 kTLS 接口。':'';
+			}
+			function cancel() { miRequest++; miCheck.disabled=false; }
+			const card=div('ei-card ei-settings',[
+				div('ei-setting ei-tx',[
+					div('ei-row ei-card-head',[
+						div('ei-title',[E('h3',{},title),
+							info('ei-'+key,'关于 '+name+' 加速','仅适用配套核心。Trojan TCP 与 Vision 外层支持收发，WS 和 gRPC 仅接收。发送等接收接管后启用。直通保留内层加密。策略只影响新建外层连接，gRPC 可能复用旧连接。更新核心后请重新检查。')]),
+						miCheck
+					]),
+					field('miCheck','small'),
+					div('ei-controls',[E('span',{},'Trojan'),miTrojan]),
+					div('ei-controls',[E('span',{},'Vision'),miVision,miApply]),
+					field('miHint','small'),field('miState','small'),
+					E('small',{},'累计字节 · 下载 / 上传。kTLS 可能由软件处理。'),
+					div('ei-row ei-vision-row',[E('span',{},name+' 直通'),field('miDirect','small')]),
+					E('details',{},[E('summary',{},'分协议统计'),
+						...Object.entries(miKinds).map(([key,name])=>div('ei-setting',[
+							E('h4',{},name),
+							...['go','kernel','fail'].map((k,i)=>div('ei-row ei-vision-row',[
+								E('span',{},['Go','kTLS','接管失败次数'][i]),field('mi_'+key+'_'+k,'small')]))
+						]))
+					])
+				])
+			]);
+			return {card,update,enable,cancel};
+		}
+		const panels=[
+			corePanel('xray','Xray','Xray','PassWall · Xray',checkXray,setXray),
+			corePanel('mihomo','Mihomo','OpenClash','OpenClash · Mihomo',checkMihomo,setMihomo)
+		];
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r25'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r26'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
 				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','“已保存”来自配置文件，“当前”来自驱动回读。先选择模式，再点应用。硬件就绪只表示通过自检，有吞吐需要同一代次的两个有效样本。软件模式下仍可能有其他硬件请求。速率不含 IPsec。')])
@@ -401,28 +462,7 @@ return view.extend({
 					...Object.entries(visionRows).map(([key,name])=>div('ei-row ei-vision-row',[E('span',{},name),field('vision_'+key,'small')]))
 				])
 			]),
-			div('ei-card ei-settings',[
-				div('ei-setting ei-tx',[
-					div('ei-row ei-card-head',[
-						div('ei-title',[E('h3',{},'OpenClash · Mihomo'),
-							info('ei-mihomo','关于 OpenClash 加速','仅适用配套 Meta 核心。Trojan TCP 与 Vision 外层支持收发，WS 和 gRPC 仅接收。发送等接收接管后启用。直通保留内层加密。策略只影响新建外层连接，gRPC 可能复用旧连接。更新核心后请重新检查。')]),
-						miCheck
-					]),
-					field('miCheck','small'),
-					div('ei-controls',[E('span',{},'Trojan'),miTrojan]),
-					div('ei-controls',[E('span',{},'Vision'),miVision,miApply]),
-					field('miHint','small'),field('miState','small'),
-					E('small',{},'累计字节 · 下载 / 上传。kTLS 可能由软件处理。'),
-					div('ei-row ei-vision-row',[E('span',{},'Mihomo 直通'),field('miDirect','small')]),
-					E('details',{},[E('summary',{},'分协议统计'),
-						...Object.entries(miKinds).map(([key,name])=>div('ei-setting',[
-							E('h4',{},name),
-							...['go','kernel','fail'].map((k,i)=>div('ei-row ei-vision-row',[
-								E('span',{},['Go','kTLS','接管失败次数'][i]),field('mi_'+key+'_'+k,'small')]))
-						]))
-					])
-				])
-			]),
+			...panels.map(p=>p.card),
 			E('details',{'class':'ei-card ei-details'},[
 				E('summary',{},[E('span',{},'诊断详情'),E('small',{},'全机统计')]),
 				diagnostics, div('ei-diagnostic-foot',[sessions,diagnosticNote])
@@ -482,11 +522,7 @@ return view.extend({
 			cells.hint.textContent=writable ? why : '';
 			const vrx=current?.mode==='auto' && current.state==='ready' && current.tls_rx_registered==='1';
 			const vready=vrx && (visionMode.value!=='both' || hw);
-			const miReady=miValue()==='off off' || (vrx && (!miValue().includes('both') || hw));
-			miTrojan.disabled=miVision.disabled=busy || !writable || !miValid(current?.mihomo_mode);
-			miApply.disabled=miTrojan.disabled || !miValid(miValue()) || !miReady ||
-				(!miSelected && miValue()===current?.mihomo_mode && miValue()===current?.mihomo_saved);
-			cells.miHint.textContent=current && !miReady?'请先启用硬件优先并检查 kTLS 接口。':'';
+			panels.forEach(p=>p.enable(vrx,hw));
 			visionMode.disabled=busy || !writable || !known(visionLabels,current?.vision_mode);
 			visionApply.disabled=visionMode.disabled || !known(visionLabels,visionMode.value) ||
 				(visionMode.value!=='off' && !vready) ||
@@ -636,12 +672,7 @@ return view.extend({
 			cells.tlsRxDelta.textContent=tlsCompletions(current,s,'tls_rx_');
 			s.tlsSampled=s.sampled;
 			current=s;
-			if (!miSelected) [miTrojan.value,miVision.value]=miValid(s.mihomo_mode)?s.mihomo_mode.split(' '):['',''];
-			cells.miState.textContent='Trojan / Vision　当前 · '+miLabel(s.mihomo_mode)+'　已保存 · '+miLabel(s.mihomo_saved);
-			const pair=(kind,key)=>['rx','tx'].map(d=>count(s.mihomo_stats?.[kind]?.[key+'_'+d])).join(' / ');
-			cells.miDirect.textContent=pair('vision','direct');
-			for (const kind of Object.keys(miKinds))
-				for (const k of ['go','kernel','fail']) cells['mi_'+kind+'_'+k].textContent=pair(kind,k);
+			panels.forEach(p=>p.update(s));
 			if (!visionSelected) visionMode.value=known(visionLabels,s.vision_mode)?s.vision_mode:'';
 			const label=v=>known(visionLabels,v)?visionLabels[v]:'—';
 			cells.visionState.textContent='当前 · '+label(s.vision_mode)+'　已保存 · '+label(s.vision_saved);
@@ -701,17 +732,6 @@ return view.extend({
 			} catch(e) { ui.addNotification(null,E('p',{},e.message),'error'); }
 			finally { busy=false; reading=false; await refresh(); controls(); }
 		}
-		miTrojan.onchange=miVision.onchange=()=>{ miSelected=true; controls(); };
-		miApply.onclick=async()=>{
-			if (miApply.disabled || busy) return;
-			busy=true; generation++; controls();
-			try {
-				const result=await setMihomo(miValue());
-				if (!result.ok) throw new Error(messages[result.error]||'OpenClash 策略切换失败');
-				miSelected=false;
-			} catch(e) { ui.addNotification(null,E('p',{},e.message),'error'); }
-			finally { busy=false; reading=false; await refresh(); controls(); }
-		};
 		visionMode.onchange=()=>{ visionSelected=true; controls(); };
 		visionApply.onclick=async()=>{
 			if (visionApply.disabled || busy) return;

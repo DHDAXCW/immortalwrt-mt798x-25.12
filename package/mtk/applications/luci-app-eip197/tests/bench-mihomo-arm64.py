@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""ARM64 Mihomo client with a local native sing-box peer, without MTK hardware."""
+"""ARM64 Mihomo or Xray client with a local native sing-box peer, without MTK hardware."""
 import argparse
 import csv
 import ctypes
@@ -79,6 +79,40 @@ def configure(tmp, args, target, handshake):
     return ports
 
 
+def configure_xray(tmp, args, target, handshake):
+    ports = configure(tmp, args, target, handshake)
+    spec = json.loads((tmp/'config.yaml').read_text())
+    ins, outs, rules = [], [], []
+    for kind, p in zip(KINDS, spec['proxies']):
+        ins.append(dict(tag=kind, listen=HOST, port=ports[kind], protocol='dokodemo-door',
+                        settings=dict(address=HOST, port=target, network='tcp')))
+        rules.append(dict(type='field', inboundTag=[kind], outboundTag=kind))
+        tls = dict(serverName='localhost', fingerprint=p.get('client-fingerprint', 'unsafe'))
+        stream = dict(network=p['network'], security='tls', tlsSettings=tls)
+        if kind != 'reality':
+            tls.update(useSystemCA=True)
+        if kind == 'reality':
+            stream.pop('tlsSettings')
+            stream.update(security='reality', realitySettings=dict(tls,
+                          publicKey=p['reality-opts']['public-key'], shortId=p['reality-opts']['short-id']))
+        elif kind == 'ws':
+            tls.update(alpn=['http/1.1'])
+            stream.update(wsSettings=dict(path='/test'))
+        elif kind == 'grpc':
+            tls.update(alpn=['h2'])
+            stream.update(grpcSettings=dict(serviceName='test'))
+        endpoint = dict(address=HOST, port=p['port'])
+        if p['type'] == 'trojan':
+            settings = dict(servers=[dict(endpoint, password=p['password'])])
+        else:
+            user = dict(id=p['uuid'], flow=p['flow'], encryption='none')
+            settings = dict(vnext=[dict(endpoint, users=[user])])
+        outs.append(dict(tag=kind, protocol=p['type'], settings=settings, streamSettings=stream))
+    config = dict(inbounds=ins, outbounds=outs, routing=dict(rules=rules), log=dict(loglevel='warning'))
+    (tmp/'config.json').write_text(json.dumps(config))
+    return ports
+
+
 def process(stack, tmp, name, argv, marker):
     log = tmp/(name+'.log')
     out = stack.enter_context(log.open('w'))
@@ -102,13 +136,16 @@ def process(stack, tmp, name, argv, marker):
 
 
 def measure(tmp, args, port, client, clock, mode, kind, inner, streams, block, writer):
-    stats = tmp/'prefix/var/run/mtk-mihomo-stats'
+    stats = tmp/'prefix/var/run'/('mtk-xray-stats' if args.xray else 'mtk-mihomo-stats')
     base = min(KINDS.index(kind), 3)*64
 
     def snapshot():
         return struct.unpack_from('<8Q', stats.read_bytes(), base)
 
     expected = hashlib.sha256(block).digest()
+    # Xray publishes splice progress in 1 MiB chunks and flushes the remainder
+    # on EOF. Check the final RX total after closing each isolated group.
+    splice = args.xray and inner == 'https'
     start_stats = snapshot()
     with ExitStack() as stack:
         socks = []
@@ -158,8 +195,16 @@ def measure(tmp, args, port, client, clock, mode, kind, inner, streams, block, w
             sys.stdout.flush()
             idx = int(direction == 'U')
             path = 4 if inner == 'https' else 0
-            if delta[path+idx] < size or any(delta[j] for j in range(6) if j//2 != path//2):
+            minimum = size - streams*(1 << 20) if splice and not idx else size
+            if delta[path+idx] < minimum or any(delta[j] for j in range(6) if j//2 != path//2):
                 raise ValueError('unexpected path or byte count')
+    if splice:
+        limit = time.monotonic()+3
+        while snapshot()[4]-start_stats[4] < (1+args.repeats)*len(block)*streams:
+            if time.monotonic() > limit:
+                raise ValueError('missing direct bytes at EOF')
+            time.sleep(.02)
+        time.sleep(1.35)  # Xray defaults to a 1 s half-close timeout.
 
 
 class CheckedServer(socketserver.ThreadingTCPServer):
@@ -183,6 +228,9 @@ def run(tmp, args):
     runtime = tmp/'prefix/var/run'
     runtime.mkdir(parents=True)
     policy, stats = runtime/'mtk-mihomo-mode', runtime/'mtk-mihomo-stats'
+    if args.xray:
+        policy, stats = runtime/'mtk-xray-mode', runtime/'mtk-xray-stats'
+        os.environ['SSL_CERT_FILE'] = str(tmp/'cert.pem')
     writer = csv.writer(sys.stdout, lineterminator='\n')
     writer.writerow('round mode transport inner streams direction bytes seconds Mbps cpu_seconds cpu_s_per_GB sha256'.split()+FIELDS)
 
@@ -199,7 +247,7 @@ def run(tmp, args):
             stack.callback(obj.shutdown)
             return obj.server_address[1]
 
-        ports = configure(tmp, args, start(helper['Target']), start(helper['Handshake']))
+        ports = (configure_xray if args.xray else configure)(tmp, args, start(helper['Target']), start(helper['Handshake']))
         process(stack, tmp, 'server', [args.peer, 'run', '-c', 'peer.json'], 'sing-box started')
         for mode in order(['off', 'rx', 'both']):
             stats.write_bytes(bytes(256))
@@ -207,8 +255,12 @@ def run(tmp, args):
             policy.write_text(mode+' '+mode+'\n')
             policy.chmod(0o644)
             with ExitStack() as resources:
-                proc = process(resources, tmp, 'client', ['qemu-aarch64-static', '-L', str(tmp/'prefix'),
-                               args.core, '-d', str(tmp), '-f', str(tmp/'config.yaml')], 'Start initial compatible provider default')
+                argv = ['qemu-aarch64-static', '-L', str(tmp/'prefix'), args.core]
+                if args.xray:
+                    proc = process(resources, tmp, 'client', argv+['run', '-c', 'config.json'], ' started')
+                else:
+                    proc = process(resources, tmp, 'client', argv+['-d', str(tmp), '-f', str(tmp/'config.yaml')],
+                                   'Start initial compatible provider default')
                 time.sleep(.3)
                 clock = ctypes.c_int()
                 rc = ctypes.CDLL(None).clock_getcpuclockid(proc.pid, ctypes.byref(clock))
@@ -228,6 +280,7 @@ if __name__ == '__main__':
     parser.add_argument('peer', type=lambda x: str(Path(x).resolve()))
     parser.add_argument('--round', type=int, required=True, choices=(1, 2))
     parser.add_argument('--repeats', type=int, default=8, choices=range(1, 65))
+    parser.add_argument('--xray', action='store_true')
     args = parser.parse_args()
     if os.getuid() != 0 or Path('/proc/self/uid_map').read_text().split()[1] == '0':
         parser.error('run with unshare -Ur as a regular user')

@@ -220,3 +220,46 @@ unshare -Ur python3 "$TEST" "$CORE" "$PEER" --round 2 > mihomo-2.csv
 ```
 
 每轮独立生成测试证书和本地节点，三种策略各启动一个新核心。第二轮反转策略、传输、内层和方向顺序，Trojan 额外使用 Chrome uTLS 指纹。每轮 108 组，每连接每方向预热后逐块校验 8 MiB 应用数据。单连接、四连接、上传、下载分别测量。窗口不含握手和预热。安装失败通常在预热阶段出现，预热计数输出到标准错误。CPU 秒只统计 Mihomo 对应的 QEMU 进程。测试要求内容校验、分路径计数、服务端处理和退出码均正常。
+
+## r26 · PassWall Xray 与可选 WAN 队列管理
+
+适用 BPI-R4 MT7988 + MT7990。使用仓库的 PassWall 片段会同时选择 sing-box 和 Xray。OpenClash 和 SQM 片段可以分别叠加。先在独立构建目录备份原配置。
+
+```sh
+scripts/kconfig.pl + defconfig/mt7988_mt7990.config defconfig/mt7988_mt7990-passwall.fragment > /tmp/r4-pass.config
+scripts/kconfig.pl + /tmp/r4-pass.config defconfig/mt7988_mt7990-openclash.fragment > /tmp/r4-both.config
+scripts/kconfig.pl + /tmp/r4-both.config defconfig/mt7988_mt7990-sqm.fragment > .config
+make defconfig
+make package/feeds/packages/xray-core/compile V=s
+```
+
+仅在 BPI-R4 同时选择 PassWall 和 luci-app-eip197 时挂接 Xray 构建。基于 feeds 的 xray-core 26.11.9-2，生成 -3。构建检查源码归档、六个修改文件、Go 1.27.5 以及 uTLS 的版本和 go.sum。Go TLS 使用构建专用 overlay，uTLS 使用独立副本。Mihomo 与 Xray 共享 Linux 收发实现，运行策略和计数各自独立。适配其他版本需要复核 TLS 内部接口。
+
+1. 在 PassWall 选择 Xray。核对运行中的进程和 /usr/bin/xray，在线更新核心可能替换加速版。
+2. 在 EIP-197 页面选择硬件优先，等待自检就绪。在「PassWall · Xray」点击「检查 Xray」。先试仅接收，再按需启用收发。两项默认关闭，策略仅作用于新连接，gRPC 复用可能要等重连。
+3. Trojan TCP 可收发，WS 和 gRPC 仅接收，UDP 保持原路径。外层须为已验证的 TLS 1.3 AES-GCM，使用普通 TCP。未匹配、内核拒绝安装时继续 Go TLS。接管后的传输错误会结束连接，避免重复发送。自定义证书验证、早期数据、额外封装等组合可能保留原路径。
+4. VLESS Vision 支持 TLS、uTLS、REALITY。非直通的外层在填充结束、接收预热至少 16 KiB 且 TLS 缓冲清空后才尝试接管。发送等接收接管成功后再切换。直通保留内层 TLS，沿用原 readv/splice，分别统计上下行。splice 每 1 MiB 或结束时结算。初始握手和填充不纳入 Vision 数据计数。
+5. /var/run/mtk-xray-mode 的两列分别为 Trojan 和 Vision，取值 off、rx、both。/var/run/mtk-xray-stats 的四组分别为 TCP、WS、gRPC、Vision，每组八个小端 uint64，依次为 Go 收发、kTLS 收发、直通收发、安装失败次数。kTLS 可能由软件执行。请在板上对照同一驱动代次的硬件完成增量与错误数。
+6. 回退时在 Xray 面板把两项设为关闭并应用，等旧连接结束。切换全局软件模式会暂停新接管，保留已保存的分核心策略。
+
+### 可选 SQM
+
+先在空闲时有线测量实际上下行稳定带宽。用实际出口设备名和速率生成供核对的配置。脚本只输出一个默认关闭的 UCI 段，不写入系统。例子假设上下行均为 40000 kbit/s。
+
+```sh
+python3 scripts/mtk-xray/sqm-profile.py pppoe-wan 40000 40000 --percent 95
+```
+
+在 LuCI 的 SQM 页面核对已有队列，按输出设置同一个出口的下载和上传速率、cake、piece_of_cake.qos。不要重复建立队列或覆盖整份配置。按接入线路核对链路开销。测试前排除硬件流量卸载、HNAT 旁路和其他整形器的影响，检查 tc -s qdisc 的 WAN 与 IFB 计数确实增加。若计数未增加、CPU 饱和或有效吞吐无法接受，停用该队列并恢复原设置。该方案会影响经过对应队列的其他流量。默认不改 HNAT、流量卸载、ACK 调度及系统 TCP 参数。
+
+### 复测
+
+在普通 Linux 用户的独立网络命名空间运行，准备 qemu-aarch64-static、ip、tc、OpenSSL、Python 3、原生 sing-box 测试端和对应架构的 Xray。测试证书与客户端配置只在临时目录生成。第二轮反转顺序。队列实验在独立回环设备上仅整形 Xray 到测试端的对应方向，比较 40 Mbit/s TBF FIFO 与 38 Mbit/s CAKE。小请求 RTT 包含本机代理处理，抖动取相邻 RTT 差的绝对值均值。
+
+```sh
+D=package/mtk/applications/luci-app-eip197/tests
+for i in 1 2; do
+  unshare -Urn sh -ec 'ip link set lo up; exec python3 "$@"' _ "$D/bench-mihomo-arm64.py" ./xray-arm64 ./sing-box-amd64 --xray --round "$i" --repeats 4 > "arm-$i.csv"
+  unshare -Urn python3 "$D/bench-xray-queue.py" ./xray-amd64 ./sing-box-amd64 --round "$i" > "queue-$i.csv"
+done
+```

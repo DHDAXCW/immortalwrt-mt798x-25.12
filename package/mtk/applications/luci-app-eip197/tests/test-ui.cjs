@@ -18,8 +18,18 @@ vm.runInContext(source,ctx);
 function flatten(n){if(!n)return [];if(Array.isArray(n))return n.flatMap(flatten);if(typeof n!=='object')return [];return [n,...flatten(n.children)]}
 const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.children)&&n.children[0]?.textContent===label);assert.equal(rows.length,1,label);return rows[0].children[1]};
 (async()=>{
- const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,mihomo_mode:'off off',mihomo_saved:'off off',mihomo_stats:{vision:{direct_rx:'0',direct_tx:'9007199254740993'}},vision_mode:'off',vision_saved:'off',vision_stats:{direct_rx:'9007199254740993',direct_tx:'0'},tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42'});
+ const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,xray_mode:'off off',xray_saved:'off off',xray_stats:{vision:{direct_rx:'11',direct_tx:'22'}},mihomo_mode:'off off',mihomo_saved:'off off',mihomo_stats:{vision:{direct_rx:'0',direct_tx:'9007199254740993'}},vision_mode:'off',vision_saved:'off',vision_stats:{direct_rx:'9007199254740993',direct_tx:'0'},tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42'});
  const root=await p;
+ const xr=field(root,'Xray 直通');
+ assert.equal(xr.textContent,'11 / 22');
+ const xrBtn=flatten(root).find(n=>n.textContent==='应用 Xray');
+ const xrV=flatten(root).find(n=>n.attrs?.['aria-label']==='Xray · Vision');
+ assert.equal(xrBtn.disabled,true);
+ xrV.value='rx';xrV.onchange();assert.equal(xrBtn.disabled,false);
+ const xrCheck=flatten(root).find(n=>n.textContent==='检查 Xray');
+ const checking=xrCheck.onclick(), req=pending.shift();
+ assert.equal(req.o.method,'xray_core');
+ req.resolve({ok:true,matched:1,total:1,source:'installed'});await checking;
  const mi=field(root,'Mihomo 直通');
  assert.equal(mi.textContent,'0 / '+BigInt('9007199254740993').toLocaleString());
  const miV=flatten(root).find(n=>n.attrs?.['aria-label']==='OpenClash · Vision');
@@ -51,6 +61,7 @@ const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.ch
  let p2=callbacks[3]();pending.shift().resolve({});await p2;
  old.resolve({epoch:'a'.repeat(32),mode:'auto',sampled:2001,tx:'800',rx:'400',pending:'0'});
  await late;
+ assert.equal(xr.textContent,"—");assert.equal(xrBtn.disabled,true);
  assert.equal(mi.textContent,"—");assert.equal(miBtn.disabled,true);
  assert.equal(direct.textContent,"—");assert.equal(button.disabled,true);
  for(const n of [rx,dma,full,total,peak])assert.equal(n.textContent,'—');
