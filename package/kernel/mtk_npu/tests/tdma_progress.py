@@ -66,7 +66,8 @@ typedef uint64_t u64;
 #define writel(v,p) (*(u32 *)(p)=(v))
 #define readl(p) (*(u32 *)(p))
 #define capable(c) admin
-#define mtk_npu_fw_rx_capable() 1
+static int fw_rx=1;
+#define mtk_npu_fw_rx_capable() fw_rx
 #define available() (running && !fault && ready && alive)
 static u64 now=2*NSEC_PER_SEC;
 #define ktime_get_ns() now
@@ -97,7 +98,7 @@ static u32 netsys_read(unsigned addr) {assert(addr==0x1b4);return pages;}
 static unsigned flip_at,desc_reads;
 static u32 live_read(void *p){
  unsigned offset=(unsigned)((unsigned char*)p-(unsigned char*)memory);
- assert(offset>=0x18000 && offset < 0x18000+3*0x3250+52*32);
+ assert(offset>=0x18000 && offset < 0x18000+3*0x3640+52*32);
  desc_reads++;
  if(flip_at==desc_reads)regs[TDMA_RX_CRX_IDX_X(1)/4]=0;
  if(flip_at==100 && desc_reads==8) return 0;
@@ -117,15 +118,30 @@ static void test_live(void){
  pages=0xf0005070;
  assert(!rx_live(v) && v[0]==10 && v[1]==1 && v[2]==112 && !v[3] && v[4]==15 &&
         !v[5] && !v[6] && !v[7] && !desc_reads);
- pages=U32_MAX;assert(rx_live(v)==-EOPNOTSUPP); pages=0;
- npu.size=0x18000+3*0x3250+52*32-1;
- assert(rx_live(v)==-EOPNOTSUPP);npu.size++;
- fault=1;assert(rx_live(v)==-EOPNOTSUPP); fault=0;
+ assert(RX_LIVE_CHECKED==0x80605282 && _IOC_SIZE(RX_LIVE_CHECKED)==sizeof(v));
+ u32 same[24];assert(!rx_live_checked(same) && !memcmp(v,same,sizeof(v)));
+ pages=U32_MAX;assert(rx_live_checked(v)==-EIO && rx_live(v)==-EOPNOTSUPP);pages=0;
+ fw_rx=0;assert(rx_live_checked(v)==-EOPNOTSUPP && rx_live(v)==-EOPNOTSUPP);fw_rx=1;
+ for(unsigned i=1;i<4;i++){
+  u32 *base=&regs[TDMA_RX_BASE_X(i)/4],saved=*base;
+  *base=0x09818000+i*0x3250;
+  assert(rx_live_checked(v)==-EPROTO && rx_live(v)==-EOPNOTSUPP && !desc_reads);
+  *base=saved;
+ }
+ puts("PASS R4 readback rejects stale offsets before touching descriptor SRAM");
+ u32 saved_cfg=regs[TDMA_GLO_CFG0/4];regs[TDMA_GLO_CFG0/4]=0;
+ assert(rx_live_checked(v)==-EPROTO && rx_live(v)==-EOPNOTSUPP);
+ regs[TDMA_GLO_CFG0/4]=saved_cfg;
+ npu.size=0x18000+3*0x3640+52*32-1;
+ assert(rx_live_checked(v)==-ERANGE && rx_live(v)==-EOPNOTSUPP);npu.size++;
+ fault=1;assert(rx_live_checked(v)==-ENODEV && rx_live(v)==-EOPNOTSUPP);fault=0;
+ assert(!memcmp(same,v,sizeof(v)) && !desc_reads);
+ puts("PASS checked RX snapshot, five failed prerequisites, unchanged legacy errors, no partial copy");
  for(unsigned slot=0;slot<52;slot++){
   for(unsigned i=0;i<4;i++){
    regs[TDMA_RX_CRX_IDX_X(i)/4]=(slot+51)%52;
    regs[TDMA_RX_DRX_IDX_X(i)/4]=(slot+1)%52;
-   u32 *d=memory+(0x18000+i*0x3250+slot*32)/4;
+   u32 *d=memory+(0x18000+i*0x3640+slot*32)/4;
    d[0]=0x09700200+i*0x40000+slot*2048;
    d[1]=0xc0000000+((slot%2?16:1600)<<8);
    d[2]=(i&2?9:5)<<8;d[4]=(i&1?(slot%2?8:13):5)<<16;
@@ -135,7 +151,7 @@ static void test_live(void){
   assert(!memcmp(before,memory,sizeof(before)));
   for(unsigned i=0;i<4;i++){
    assert(v[8+i]==(slot+51)%52 && v[12+i]==(slot+1)%52);
-   u32 *d=memory+(0x18000+i*0x3250+slot*32)/4;
+   u32 *d=memory+(0x18000+i*0x3640+slot*32)/4;
    if(i==0)d[0]++;else d[1]=i==1?0x80004000:i==2?0xc0064100:0xc0000f00;
   }
   assert(!rx_live(v) && v[4]==15 && !v[5] && !v[6] && !v[7]);
@@ -143,7 +159,7 @@ static void test_live(void){
  for(unsigned i=0;i<4;i++){
   regs[TDMA_RX_CRX_IDX_X(i)/4]=51;
   regs[TDMA_RX_DRX_IDX_X(i)/4]=1;
-  u32 *d=memory+(0x18000+i*0x3250)/4;
+  u32 *d=memory+(0x18000+i*0x3640)/4;
   d[0]=0x09700200+i*0x40000;d[1]=0xc0004000;
  }
  flip_at=2;desc_reads=0;assert(!rx_live(v) && v[4]==13 && v[5]==13 && v[6]==8 && v[7]==12);
@@ -172,7 +188,9 @@ int main(void)
  assert(rx_open(NULL,&f)==-EOPNOTSUPP);
  regs[TDMA_GLO_CFG0/4]=RX_DMA_EN;
  for(unsigned i=0;i<4;i++){
-  regs[TDMA_RX_BASE_X(i)/4]=0x09818000+i*0x3250;
+  /* BPI-R4 readback, independent of driver constants. */
+  const u32 bases[]={0x09818000,0x0981b640,0x0981ec80,0x098222c0};
+  regs[TDMA_RX_BASE_X(i)/4]=bases[i];
   regs[TDMA_RX_MAX_CNT_X(i)/4]=52;
   regs[TDMA_RX_CRX_IDX_X(i)/4]=51;
  }
@@ -638,6 +656,21 @@ assert result['samples'] == 5 and not result['crx_changed_mask']
 assert result['from_wdma_mask'] == 3 and result['to_wdma_mask'] == 6
 assert result['completed_head_mask'] == 7 and result['drx_changed_mask'] == 7
 assert result['peak_pending'] == [1, 2, 51, 0]
+assert result['wdma_src_only_mask'] == 1 and result['wdma_dst_only_mask'] == 4
+assert result['wdma_both_mask'] == 2
+# Same ring, distinct descriptors. Combining source/destination over time
+# must not turn separate ingress and egress observations into a peer head.
+up, down = busy.copy(), busy.copy()
+up[5:8] = [1, 1, 0]
+down[5:8] = [1, 0, 1]
+down[8], down[12] = 0, 2
+for rows in ([up, down], [up, None, down], [down, up, up]):
+    win, obs = report(rows)
+    assert obs['from_wdma_mask'] == obs['to_wdma_mask'] == 1
+    assert obs['wdma_src_only_mask'] == obs['wdma_dst_only_mask'] == 1
+    assert obs['wdma_both_mask'] == 0 and win['copies'] == 3
+assert report([empty])[0]['wdma_both_mask'] == 0
+print('PASS WDMA endpoints per stable descriptor, direction changes and sealed totals')
 assert report([empty, None, busy])[-1]['drx_changed_mask'] == 0
 silent = empty.copy()
 silent[16] = 4
@@ -652,3 +685,42 @@ for field, value in [(0, 2), (2, 4096), (3, 13), (4, 14), (5, 1), (6, 8), (9, 52
         continue
     raise AssertionError((field, value))
 print('PASS live reader, gaps, no duplicate sealed windows, idle, reset and 13 malformed reports')
+
+# Only an unknown ioctl authorizes trying the old ABI.
+def negotiate(*events):
+    calls = []
+    stream = iter(events)
+
+    def ioctl(fd, cmd, payload):
+        assert fd == 17 and payload == bytes(96)
+        calls.append(cmd)
+        event = next(stream)
+        if event:
+            raise OSError(event, 'simulated')
+        return payload
+    return reader['live_reader'](ioctl, 17), calls
+
+
+checked, legacy = 0x80605282, 0x80605275
+read, calls = negotiate(errno.ENOTTY, 0, 0)
+assert read() == read() == bytes(96) and calls == [checked, legacy, legacy]
+for failure, text in [(errno.ENODEV, 'runtime'), (errno.EOPNOTSUPP, 'firmware'),
+                      (errno.ERANGE, 'mapping'), (errno.EPROTO, 'layout'), (errno.EIO, 'NETSYS'),
+                      (errno.ENOTTY, 'legacy driver')]:
+    read, calls = negotiate(failure, errno.EOPNOTSUPP)
+    try:
+        read()
+    except ValueError as exc:
+        assert text in str(exc)
+    else:
+        raise AssertionError(failure)
+    assert calls == ([checked, legacy] if failure == errno.ENOTTY else [checked])
+for failure in (errno.EPERM, errno.EAGAIN, errno.EFAULT):
+    read, calls = negotiate(failure)
+    try:
+        read()
+    except OSError as exc:
+        assert exc.errno == failure and calls == [checked]
+    else:
+        raise AssertionError(failure)
+print('PASS checked RX reader, legacy fallback, permission, retry and copy errors')

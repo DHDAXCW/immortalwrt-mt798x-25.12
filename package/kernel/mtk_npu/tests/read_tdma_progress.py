@@ -65,6 +65,7 @@ def observe(read, emit, count=3000, delay=0.02):
     prev = epoch = seal = None
     samples = skipped = pages_max = consumed = produced = active_mask = 0
     confirmed = from_wifi = to_wifi = unstable = 0
+    source_only = destination_only = both = 0
     peak = [0] * 4
     for step in range(count):
         if step:
@@ -87,6 +88,11 @@ def observe(read, emit, count=3000, delay=0.02):
         confirmed |= done
         from_wifi |= src
         to_wifi |= dst
+        # A ring can change direction between reads. Classify the two
+        # endpoints of each stable head before merging any observations.
+        source_only |= src & ~dst
+        destination_only |= dst & ~src
+        both |= src & dst
         if active:
             active_mask |= done
         for i in range(4):
@@ -114,8 +120,38 @@ def observe(read, emit, count=3000, delay=0.02):
     emit(dict(samples=samples, skipped=skipped, max_pse_pages=pages_max, peak_pending=peak,
               unstable_mask=unstable, crx_changed_mask=consumed, drx_changed_mask=produced,
               completed_head_mask=confirmed, from_wdma_mask=from_wifi, to_wdma_mask=to_wifi,
-              during_observer_mask=active_mask, state='wdma-head' if from_wifi | to_wifi else
+              wdma_src_only_mask=source_only, wdma_dst_only_mask=destination_only,
+              wdma_both_mask=both, during_observer_mask=active_mask,
+              state='wdma-head' if from_wifi | to_wifi else
               'completed-head' if confirmed else 'no-completed-head-observed'))
+
+
+def live_reader(ioctl, fd):
+    # Negotiate once per open file. Never downgrade a real layout or
+    # ownership failure, and never combine data from different snapshots.
+    checked = 0x80605282
+    legacy = 0x80605275
+    cmd = checked
+    stages = {errno.ENODEV: 'NPU runtime unavailable',
+              errno.EOPNOTSUPP: 'firmware lacks the RX observer',
+              errno.ERANGE: 'descriptor mapping too small',
+              errno.EPROTO: 'native TDMA RX layout or cursor unavailable',
+              errno.EIO: 'NETSYS TDMA page read unavailable'}
+
+    def read():
+        nonlocal cmd
+        try:
+            return ioctl(fd, cmd, bytes(96))
+        except OSError as exc:
+            if cmd == checked and exc.errno == errno.ENOTTY:
+                cmd = legacy
+                return read()
+            if cmd == checked and exc.errno in stages:
+                raise ValueError('RX_LIVE: ' + stages[exc.errno]) from exc
+            if cmd == legacy and exc.errno == errno.EOPNOTSUPP:
+                raise ValueError('RX_LIVE: legacy driver, failed prerequisite unknown') from exc
+            raise
+    return read
 
 
 def live():
@@ -123,11 +159,11 @@ def live():
     import json
     try:
         with open('/proc/npu/mirror', 'rb', buffering=0) as fd:
-            observe(lambda: fcntl.ioctl(fd.fileno(), 0x80605275, bytes(96)),
+            observe(live_reader(fcntl.ioctl, fd.fileno()),
                     lambda row: print(json.dumps(row), flush=True))
     except OSError as exc:
         if exc.errno in (errno.ENOTTY, errno.EOPNOTSUPP, errno.ENOENT):
-            raise SystemExit('Live view unavailable. Requires NPU r47+ and the ReBB RX observer.')
+            raise SystemExit('Live view unavailable. Check the NPU mirror endpoint and driver version.')
         raise
     except ValueError as exc:
         raise SystemExit(str(exc))

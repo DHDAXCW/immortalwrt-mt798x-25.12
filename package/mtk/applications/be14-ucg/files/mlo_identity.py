@@ -384,7 +384,67 @@ def _l3_device(scope, device, vlan_cache):
             and data.get("protocol") == "802.1Q")
 
 
-def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=None, claims6=None):
+def _local_lease_evidence(rows, leases, devices, claims):
+    """Candidates only. The second driver census and a pinned local BSS must still agree."""
+    if not isinstance(leases, list):
+        return {}
+    by_ip, by_mac = defaultdict(list), defaultdict(list)
+    for lease in leases:
+        if not isinstance(lease, dict):
+            return {}
+        ip, mac = lease.get("ipaddr"), str(lease.get("macaddr", "")).lower()
+        if isinstance(ip, str):
+            by_ip[ip].append(mac)
+            by_mac[mac].append(ip)
+    # A global lease can only corroborate a unique recent neighbor. Even
+    # another bridge's entry may veto the join, never supply an address.
+    ips, owners, pending = defaultdict(list), defaultdict(list), {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return {}
+        ip, mac, dev = row.get("dst"), str(row.get("lladdr", "")).lower(), row.get("dev")
+        if not isinstance(ip, str) or ":" in ip:
+            continue
+        ips[mac].append(ip)
+        owners[ip].append(mac)
+        age = row.get("confirmed")
+        if (isinstance(dev, str) and len(devices.get(dev, ())) == 1 and _unicast(mac)
+                and row.get("state") in (["STALE"], ["DELAY"], ["PROBE"])
+                and row.get("flags", []) == [] and not row.get("proxy") and not row.get("extern_learn")
+                and type(age) is int and 0 <= age < 300):
+            pending[mac] = dev, ip, age
+    if not pending:
+        return {}
+    result = {}
+    subnets, own = _local_subnets()
+    for lease in leases:
+        mac = str(lease.get("macaddr", "")).lower()
+        if mac not in pending:
+            continue
+        dev, ip, age = pending[mac]
+        ttl = lease.get("expires")
+        if (type(ttl) is not int or ttl <= 0 or by_ip[ip] != [mac] or by_mac[mac] != [ip]
+                or ips[mac] != [ip] or owners[ip] != [mac] or ip in own
+                or claims.get((dev, ip), set()) - {mac}):
+            continue
+        try:
+            address = ipaddress.IPv4Address(ip)
+        except ValueError:
+            continue
+        if (address.is_multicast or address.is_loopback or address.is_link_local
+                or address.is_reserved or not address.packed[0]):
+            continue
+        matches = [(name, net) for (name, _), nets in subnets.items() for net in nets if address in net]
+        if (len(matches) == 1 and matches[0][0] == dev and
+                address not in (matches[0][1].network_address, matches[0][1].broadcast_address)):
+            # Keep the name bound to this exact lease. Publish neither
+            # field until the FDB and association-age tests have passed.
+            result[dev, mac] = ip, age, _lease_hostname(lease)
+    return result
+
+
+def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=None, claims6=None,
+                 local_leases=None):
     # Only current, positive evidence. An absent lease source is normal on
     # a bridged AP; unscoped dnsmasq/luci-rpc host hints are not a substitute.
     addresses, names, owners = defaultdict(set), defaultdict(set), defaultdict(set)
@@ -410,9 +470,10 @@ def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=
     # A bridge can keep forwarding long after the AP stops exchanging
     # packets with a peer. Keep aging neighbors separate from live evidence.
     pending, pending6 = defaultdict(list), defaultdict(dict)
-    args = (["ip", "-j", "-s", "neigh", "show"] if cache is not None else
+    args = (["ip", "-j", "-s", "neigh", "show"] if cache is not None or local_leases is not None else
             ["ip", "-j", "neigh", "show", "nud", "reachable"])
-    for row in _json_rows(args, list):
+    rows = _json_rows(args, list)
+    for row in rows:
         if not isinstance(row, dict):
             continue
         dev, mac, value = row.get("dev"), str(row.get("lladdr", "")).lower(), row.get("dst")
@@ -420,7 +481,8 @@ def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=
         if (not isinstance(dev, str) or dev not in devices or not _unicast(mac)
                 or not isinstance(flags, list) or "proxy" in flags or row.get("proxy")):
             continue
-        if row.get("state") == ["REACHABLE"] or (cache is None and "state" not in row):
+        if (row.get("state") == ["REACHABLE"] or
+                (cache is None and local_leases is None and "state" not in row)):
             add(dev, mac, value)
         elif (len(devices[dev]) == 1 and row.get("state") in (["STALE"], ["DELAY"], ["PROBE"])
               and isinstance(value, str) and not flags and not row.get("extern_learn")):
@@ -488,7 +550,49 @@ def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=
             for mac in macs:
                 addresses[dev, mac, ipaddress.ip_address(ip).version].discard(ip)
                 names.pop((dev, mac, ip), None)
+    # dnsmasq + odhcpd-ipv6only does not expose dhcp.ipv4leases.
+    # Global leases never supply a station or resolve conflicting owners.
+    if not groups and (local_leases is not None or any(
+            family == 4 and values for (_, _, family), values in addresses.items())):
+        leases = _json_rows(["ubus", "-t", "1", "call", "luci-rpc", "getDHCPLeases",
+                             '{"family":4}'], dict).get("dhcp_leases")
+        _lease_names(leases, devices, addresses, names)
+        if local_leases is not None:
+            local_leases.update(_local_lease_evidence(rows, leases, devices, claims or {}))
     return addresses, names
+
+
+def _lease_hostname(lease):
+    name = lease.get("hostname")
+    if (isinstance(name, str) and len(name) <= 96
+            and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name)):
+        return name
+
+
+def _lease_names(leases, devices, addresses, names):
+    if not isinstance(leases, list):
+        return
+    candidates = defaultdict(list)
+    for lease in leases:
+        if not isinstance(lease, dict):
+            continue
+        value, expires = lease.get("ipaddr"), lease.get("expires")
+        if isinstance(value, str) and type(expires) is int and expires > 0:
+            candidates[value].append(lease)
+    ports = defaultdict(set)
+    for (dev, mac, family), ips in addresses.items():
+        if family == 4:
+            for ip in ips:
+                ports[ip].add((dev, mac))
+    for ip, rows in candidates.items():
+        if len(rows) != 1 or len(ports[ip]) != 1:
+            continue
+        dev, mac = next(iter(ports[ip]))
+        lease = rows[0]
+        name = _lease_hostname(lease)
+        if (len(devices.get(dev, ())) == 1 and str(lease.get("macaddr", "")).lower() == mac
+                and _unicast(mac) and name and not names.get((dev, mac, ip))):
+            names[dev, mac, ip].add(name)
 
 
 def _learned_ports():
@@ -875,6 +979,8 @@ def inform_binding(ap):
     # by a second read. L3 loss on the *same* proven bridge is harmless.
     group = ap.get("inform_mlo")
     device = (ap.get("address_device") or ap.get("bridge_device")) if group else None
+    if ap.get("standalone") is True and not group and ap["inform_binding"] == "local":
+        return ("local", None, ap.get("address_device"), ap.get("address_network"), ap.get("section"))
     return ap["inform_binding"], group, device
 
 
@@ -921,6 +1027,10 @@ class InformIdentity:
         self.mld_links = set()
         prior_sources, self.confirmed_sources = self.confirmed_sources, {}
         self.model_edits = {}
+        self.local_ports = set()
+        self.local_models = {}
+        self.local_ipv4 = {}
+        self.local_hostnames = {}
         vaps = report.get("vap_table", ())
         if runtime_abi() != 2:
             for table in ("vap_table", "radio_table", "radio_table_stats"):
@@ -966,11 +1076,13 @@ class InformIdentity:
         observe = bool(recent) or any(
             getattr(records, "uplink", None) and (not self.controller or getattr(records, "has_uplink", False))
             for _, (_, _, _, records) in before.values())
+        pins = getattr(report, "local_pins", ()) if self.controller else ()
+        local_leases = {} if any(p[:2] in pins for p in l3_domains) else None
         neighbors, hostnames = _l3_evidence(devices, cache if observe or not self.controller else None,
-                                            ip_claims, self.controller, display_v6, claims6)
+                                            ip_claims, self.controller, display_v6, claims6, local_leases)
         has_v6 = display_v6 is not None and any(
             getattr(item[3], "uplink6", None) for _, item in before.values())
-        learned = _learned_ports() if cache or observe or display_v6 or has_v6 else {}
+        learned = _learned_ports() if cache or observe or display_v6 or has_v6 or local_leases else {}
         after = self._snapshot(ports)
         proof = getattr(report, "bindings", {}) if self.controller else {}
 
@@ -1161,6 +1273,35 @@ class InformIdentity:
             for owner, setup in primary.items():
                 primary[owner] = _report_link(keys[owner], vaps, before, after, setup, active.get(owner))
         self.incomplete_vaps = {vaps[i].get("name") for i in bad | uncertain}
+        # A reporting alias may decorate verified ordinary rows only. It
+        # cannot make a partial census or an unproven bridge trustworthy.
+        if self.controller:
+            for i, v in enumerate(vaps):
+                p = _port(v)
+                if (i in bad or i in uncertain or p not in before or p not in after
+                        or p[:2] not in proof or len(proof[p[:2]]) != 5
+                        or before[p] != ((None, proof[p[:2]]), after[p])):
+                    continue
+                binding = proof[p[:2]]
+                if (binding[0] == "local" and binding[2] and binding[3]
+                        and report.address_domains.get(p[:2]) == (binding[3], binding[2])
+                        and _l3_device(after[p][1], binding[2], vlan_cache)
+                        and all(row[4] == 1 for row in rows.get(i, ()))):
+                    self.local_ports.add(p[:2])
+                    dev = binding[2]
+                    if not local_leases or p[:2] not in pins or after[p][1] != (dev, None):
+                        continue
+                    for _, sta, link, owner, *_ in rows.get(i, ()):
+                        if neighbors.get((dev, owner, 4)):
+                            continue
+                        lease = local_leases.get((dev, owner))
+                        if not lease:
+                            continue
+                        ip = _cache_hint(lease[:2], learned, after[p][1], owner, p[0], sta.get("uptime"))
+                        if ip:
+                            self.local_ipv4[p[0], link] = ip
+                            if lease[2]:
+                                self.local_hostnames[p[0], link, ip] = lease[2]
         configured = {h["mac"]: h["custom"]["product_model"]
                       for h in report.get("fingerprints", {}).get("hosts", ())
                       if h.get("custom", {}).get("product_model")}
@@ -1318,6 +1459,9 @@ class InformIdentity:
             for i, station, link, *_ in group:
                 if i in bad:
                     continue
+                if (name and self.controller and not manual[key] and not mlo
+                        and (vaps[i]["name"], vaps[i]["bssid"]) in self.local_ports):
+                    self.local_models[vaps[i]["name"], link] = name
                 if name and (manual[key] or not self.controller):
                     station["device_name"] = name
                     if not self.controller:

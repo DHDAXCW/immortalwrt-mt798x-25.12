@@ -278,7 +278,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r35'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r61'});
 		const ready = new Promise(resolve => {
 			const timer = setTimeout(resolve, 3000);
 			link.onload = link.onerror = () => { clearTimeout(timer); resolve(); };
@@ -333,8 +333,7 @@ return view.extend({
 		const guardText=div(''), eipModules=div('dp-flow-grid'), eipCounters=div('dp-rules');
 		function panel(name,title,status,children) {
 			const attrs={'class':'dp-fold dp-'+name};
-			// Apply the responsive default once. Polling must respect manual toggles.
-			if (window.matchMedia('(min-width: 52.01rem)').matches) attrs.open='';
+			// Initially collapsed on every screen. Polling must respect manual toggles.
 			return E('details',attrs,[
 				E('summary',{},[label(title),status]),...children
 			]);

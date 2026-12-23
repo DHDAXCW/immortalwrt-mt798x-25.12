@@ -18,7 +18,8 @@ vm.runInContext(source,ctx);
 function flatten(n){if(!n)return [];if(Array.isArray(n))return n.flatMap(flatten);if(typeof n!=='object')return [];return [n,...flatten(n.children)]}
 const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.children)&&n.children[0]?.textContent===label);assert.equal(rows.length,1,label);return rows[0].children[1]};
 (async()=>{
- const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,xray_mode:'off off',xray_saved:'off off',xray_stats:{vision:{direct_rx:'11',direct_tx:'22'}},mihomo_mode:'off off',mihomo_saved:'off off',mihomo_stats:{vision:{direct_rx:'0',direct_tx:'9007199254740993'}},vision_mode:'off',vision_saved:'off',vision_stats:{direct_rx:'9007199254740993',direct_tx:'0'},tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42'});
+ const ipsec={tx:{sa:1,stale:1,packets:'9',bytes:'72'},rx:{sa:2,stale:0,packets:'3',bytes:'36893488147419103230'}};
+ const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,xray_mode:'off off',xray_saved:'off off',xray_stats:{vision:{direct_rx:'11',direct_tx:'22'}},mihomo_mode:'off off',mihomo_saved:'off off',mihomo_stats:{vision:{direct_rx:'0',direct_tx:'9007199254740993'}},vision_mode:'off',vision_saved:'off',vision_stats:{direct_rx:'9007199254740993',direct_tx:'0'},tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',shared_rx_records:'5',shared_rx_bytes:'9007199254740993',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42',sa_valid:true,sa:3,stale:1,ipsec});
  const root=await p;
  const xr=field(root,'Xray 直通');
  assert.equal(xr.textContent,'11 / 22');
@@ -49,7 +50,16 @@ const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.ch
  assert.equal(select.value,'off');assert.equal(button.disabled,true);
  select.value='rx';select.onchange();assert.equal(button.disabled,false);
  select.value='both';select.onchange();assert.equal(button.disabled,true);
+ const submitted=field(root,'TX 提交 · 包 / 字节'),delivered=field(root,'RX 交付 · 包 / 字节');
+ assert.equal(submitted.textContent,'9 / 72');
+ assert.equal(delivered.textContent,'3 / '+BigInt(ipsec.rx.bytes).toLocaleString());
+ assert.equal(field(root,'待更新 SA · TX / RX').textContent,'1 / 0');
+ assert.equal(field(root,'已配置 SA · TX / RX').textContent,'1 / 2');
  const rx=field(root,'硬件解密字节');assert.equal(rx.textContent,BigInt('9007199254740993').toLocaleString());
+ const shared=field(root,'其中共享 DMA · 记录 / 字节');
+ const sharedRow=flatten(root).find(el=>el.children?.[1]===shared);
+ assert.equal(sharedRow.hidden,false);
+ assert.equal(shared.textContent,'5 / '+BigInt('9007199254740993').toLocaleString());
  const dma=field(root,'DMA 超时'), full=field(root,'RX 队列满'), total=field(root,'加密成功');
  assert.equal(dma.textContent,'1');assert.equal(full.textContent,'2');assert.equal(total.textContent,'42');
  const receive=callbacks[1]();
@@ -64,15 +74,25 @@ const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.ch
  assert.equal(xr.textContent,"—");assert.equal(xrBtn.disabled,true);
  assert.equal(mi.textContent,"—");assert.equal(miBtn.disabled,true);
  assert.equal(direct.textContent,"—");assert.equal(button.disabled,true);
- for(const n of [rx,dma,full,total,peak])assert.equal(n.textContent,'—');
+ for(const n of [rx,dma,full,total,peak,submitted,delivered])assert.equal(n.textContent,'—');
  p2=callbacks[3]();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:4000,tx:'0',rx:'0',pending:'0',tls_rx_registered:'0',tls_rx_hw:'0',tls_rx_bytes:'0',dma_timeouts:'0',rx_queue_full:'0',enc:'0'});await p2;
+ assert.equal(sharedRow.hidden,true); assert.equal(shared.textContent,'—');
  for(const n of [rx,dma,full,total])assert.equal(n.textContent,'0');
  assert.equal(peak.textContent,'—');
  p2=callbacks[3]();
  pending.shift().resolve({ok:true,loaded:true,state:'unknown',sampled:5000,tx_sw:'7',rx_sw:'0'});
  await p2;
- for(const n of [rx,dma,full,total,peak])assert.equal(n.textContent,'—');
+ for(const n of [rx,dma,full,total,peak,submitted,delivered])assert.equal(n.textContent,'—');
  assert.equal(field(root,'系统 kTLS 会话累计 · TX / RX').textContent,'7 / 0');
+ let n=6000;
+ for(const [patch,expected] of [[{},'9 / 72'],[{sa:2},'—'],[{ipsec:{...ipsec,rx:{...ipsec.rx,packets:'-1'}}},'—'],[{sa_valid:false},'—']]){
+   p2=callbacks[3]();
+   pending.shift().resolve({ok:true,loaded:true,epoch:'a'.repeat(32),state:'unknown',sampled:n++,sa_valid:true,sa:3,stale:1,ipsec,...patch});
+   await p2;
+   assert.equal(submitted.textContent,expected);
+   assert.equal(rx.textContent,'—');
+ }
+ console.log('PASS separate XFRM accounting and invalidation without TLS counters');
  console.log('PASS late rate, peak, epoch loss and global counters');
  console.log('PASS complete render: separate RX/TX fields, full precision, failure clears stale diagnostics, real zero recovery');
 })().catch(e=>{console.error(e);process.exitCode=1});

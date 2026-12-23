@@ -182,6 +182,12 @@ local function station_table(stations, hosts, ap)
                 uptime=sta.connected_time, signal=dbm(sta.signal), noise=dbm(sta.noise),
                 ip=(host.ipaddrs or {})[1], hostname=label(host.name),
                 device_name=override, model_source=override and "manual"}
+            if req.op == "snapshot" and ap.standalone and ap.inform_binding == "local"
+                and type(sta.inactive) == "number" and type(row.uptime) == "number"
+                and sta.inactive >= 0 and sta.inactive <= row.uptime * 1000 then
+                ap.local_idle = ap.local_idle or {}
+                ap.local_idle[mac] = math.floor(sta.inactive / 1000)
+            end
             if #(host.ip6addrs or {}) > 0 then row.ipv6 = host.ip6addrs end
             -- Older iwinfo versions may wrap an out-of-range noise floor
             -- or report signal == noise when the SNR query failed.
@@ -520,7 +526,11 @@ local function snapshot()
     local networks = {}
     local owned = selected()
     local stale_mlo = {}
-    local mlo_busy = automatic and group_reserved() or false
+    -- This boot only. Never reconstruct a group just detached by S18
+    -- from the restored schedule or an immediate controller replay.
+    local recovered = automatic and config.wlan_id and config.wlan_id ~= ""
+        and fs.readfile("/var/run/be14-ucg-mlo-recovered") == config.wlan_id .. "\n"
+    local mlo_busy = automatic and (recovered or group_reserved()) or false
     for name, dev in pairs(profile.devname_ridx) do
         local band = l1.device_band(dev)
         local code = codes[band]
@@ -571,17 +581,27 @@ local function snapshot()
                 for _, option in pairs(options) do slots[#slots+1] = option end
             end
             cursor:foreach("wireless", "wifi-iface", function(c)
-                if c.device ~= name or c.mode ~= "ap" then return end
-                local section = c[".name"]
+                if c.mode ~= "ap" then return end
+                local section, device = c[".name"], c.device
+                -- netifd also accepts list device. Only observe an unbound local
+                -- singleton. Never broaden slot selection or provisioning.
+                local listed = type(device) == "table"
+                if listed then
+                    if not measuring or req.direct or device[1] ~= name or next(device) ~= 1
+                        or next(device, 1) ~= nil or owned[section] or previous_networks[section]
+                        or c.be14_ucg_managed or c.be14_ucg_mlo or c.be14_ucg_scheduled then return end
+                    local current = live[section]
+                    if current and (not current.config or current.config.mode ~= "ap") then return end
+                elseif device ~= name then return end
                 local legacy_group = (c.mldgroup == nil or c.mldgroup == "") and defs.disabled(c.mlo)
-                if automatic and (c.mldgroup == "1" or legacy_group) then
+                if not listed and automatic and (c.mldgroup == "1" or legacy_group) then
                     if not (controller_mlo(c) and managed[section]) then
                         mlo_busy = true
                     elseif not owned[section] then
                         stale_mlo[section] = c.be14_ucg_mlo
                     end
                 end
-                if req.op == "overview" and live[section] and live[section].ifname ~= dev.main_ifname
+                if not listed and req.op == "overview" and live[section] and live[section].ifname ~= dev.main_ifname
                     and section:match("^be14_ucg_[%w_]+$") and c.mldgroup == "0"
                     and not defs.disabled(c.mlo) and not defs.disabled(c.disabled) then
                     candidates[#candidates+1] = {section=section, band=code}
@@ -597,7 +617,7 @@ local function snapshot()
                 row.frequency = row.frequency or info.frequency
                 row.country = row.country or info.country
                 row.live_htmode = row.live_htmode or info.htmode
-                if c.ssid and not defs.disabled(c.disabled) and not (automatic and owned[section]) then
+                if not listed and c.ssid and not defs.disabled(c.disabled) and not (automatic and owned[section]) then
                     other_ssids[c.ssid] = true
                     if observed then other_ssids[observed] = true end
                 end
@@ -662,8 +682,12 @@ local function snapshot()
                             and not iface_disabled(vif.config.disabled) then
                             local applied = vif.config.mldgroup
                             if applied == nil and defs.disabled(vif.config.mlo) then applied = 1 end
+                            -- An old textual flag needs independent confirmation
+                            -- by netifd as well as the applied driver profile.
+                            local local_flag = not bound and (c.mldgroup == nil or c.mldgroup == "")
+                                and c.mlo == "true" and vif.config.mlo == true
                             local grouped = group == "1" and ap.identity_network and eht
-                                and (c.mldgroup == "1" or legacy_group) and tostring(applied) == "1"
+                                and (c.mldgroup == "1" or legacy_group or local_flag) and tostring(applied) == "1"
                             if bound and (not automatic or (c.be14_ucg_managed == "1" and n == provision_net)) then
                                 if grouped and controller_mlo(c) and c.be14_ucg_mlo == config.wlan_id then
                                     ap.inform_binding, ap.inform_mlo = config.wlan_id, c.encryption
@@ -676,6 +700,15 @@ local function snapshot()
                                 and not c.be14_ucg_scheduled and not previous_networks[section] then
                                 ap.inform_binding = "local"
                                 if grouped then ap.inform_mlo = c.encryption end
+                                -- Only an independently running standalone local AP can
+                                -- opt in to statistical association with a WLAN.
+                                local function off(v)
+                                    return v == nil or v == "0" or v == 0 or v == false or v == "false"
+                                end
+                                if group == "0" and off(c.mldgroup) and off(applied) and off(c.mlo)
+                                    and off(vif.config.mlo) and not c.be14_direct and vif.config.mode == "ap" then
+                                    ap.standalone = true
+                                end
                             end
                         end
                         if n then
@@ -784,7 +817,7 @@ local function snapshot()
         firmware_version=config.firmware_version, candidates=candidates, sshd_port=tonumber(config.sshd_port or 22),
         automatic=automatic, slots=slots, direct_radios=req.direct and direct_radios or nil,
         driver_policy=fs.stat("/sys/module/mt_wifi/parameters/bss_policy") ~= nil,
-        mlo_busy=mlo_busy, stale_mlo=next(stale_mlo) and stale_mlo or nil,
+        mlo_recovered=recovered or nil, mlo_busy=mlo_busy, stale_mlo=next(stale_mlo) and stale_mlo or nil,
         other_ssids=other_ssids, missing_selection=next(owned) ~= nil,
         management_network=mgmt_net, provision_network=net, provision_device=dev, provision_mac=device_mac(dev),
         upstream_bridge=upstream_error == nil, upstream_error=upstream_error,

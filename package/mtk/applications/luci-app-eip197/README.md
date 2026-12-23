@@ -1,5 +1,23 @@
 # MTK EIP-197
 
+## r28 · TLS 1.3 下载共享 DMA 缓冲
+
+仅供隔离板测试。25.12 的 crypto-eip r16 和定制 24.10 的 r13 提供只读模块参数 `tls_rx_shared`，默认关闭。LuCI 不修改模块加载参数。只有在隔离板启动时显式选择 `lookaside=1 tls_rx_shared=1`、自检通过、策略已允许硬件并有兼容的 kTLS 接收连接时，才可能产生实际完成记录。保留默认 Go 策略和原有回退。
+
+环 1 的 TLS RX 只使用一块私有包缓冲，收发描述符引用同一 DDK 句柄。输入包含 5 字节关联数据和 16 字节标签，输出从偏移 0 开始。驱动确认结果身份、认证、长度、SA 失效及注销成功后才写回调用方。超时继续隔离，只有原有可选迟到核验允许比对已认证的软件副本。设备未获得调用方页面、网卡描述符或 NPU 环的所有权。
+
+诊断详情里「其中共享 DMA」显示 `tls_rx_shared_stats` 的记录数和有效载荷字节数。它们已经计入 TLS 下载硬件完成，不累加到吞吐图。缺接口、未选择、计数异常或驱动代次变化时隐藏。自检、软件回退、迟到完成均不计入。各个 sysfs 文件分次读取，验收宜在同一驱动代次、连接排空后比较增量。
+
+隔离板先用双缓冲作对照，再冷启动测试单缓冲。核对双向内容、认证错误、硬件完成、回退、队列排空、DMA API 调试日志和同速 CPU。单缓冲省去一次包分配和映射，仍保留输入聚集、认证后输出复制。不要据此推断网卡到应用的全程零拷贝或性能提升。回退时移除实验参数，使用匹配驱动和 DDK 的固件冷启动，不热卸载。
+
+## r27 · MT7988 的两条卸载路径
+
+TLS 记录沿用现有应用策略、kTLS 和 EIP‑197。IPsec ESP 沿用 Linux XFRM 与 MTK Inline，要求驱动接受对应的设备、方向、算法和 SA。应用只读已有接口，不下发 SA，不切换 PPE、密钥或 DMA 所有权。AN7581 的 SOE、EIP93 和性能数据不能作为 R4 的接口或基准。
+
+诊断详情按方向汇总 `mtk_crypto/xfrm_params`。只统计已配置 SA 的主机提交与交付，待更新项仅计数量。删除或重建 SA 后读数可以下降。主机计数不代表硬件完成、线上字节或对端收到的有效载荷。缺测、格式异常和驱动代次变化时省略该组。全机吞吐曲线和模式控制沿用原接口。
+
+核验 IPsec 时应在隔离链路分别检查双向 SA、对端内容、ESP 错误和同吞吐 CPU 成本。核验 TLS 时单独核对记录完成、回退与认证错误。两个测试都不能用注册成功或单向提交代替接收证据。
+
 ## r16 状态与读数
 
 - **已保存**读取配置文件中的模式和发送偏好，不包含尚未提交的 UCI 编辑。**当前**是驱动回读。**策略文件**说明运行时发布了哪项策略。下拉框中的选择在应用前不会改变设备。
@@ -13,10 +31,12 @@
 打开 LuCI → MTK → EIP-197。安装插件和刷新状态均不会主动加载 EIP。
 需要配套的 MT7988A 内核、PCE、HNAT、DDK、EIP 固件及支持受管接口的
 crypto-eip-inline。首次选择硬件优先并确认后按需加载。通过自检并应用后写入 `/etc/config/eip197`。
-启动时在 TurboACC 之后、PassWall 之前恢复。保留配置升级需要目标固件也带有 r9 或更高版本。
+r26 起，S96 通过 procd 在后台请求一次恢复。其他启动任务可继续进行，恢复前建立的连接沿用原路径。
+备份端和目标端均使用 r26 或更新版本时，默认备份会保留已有的 `/etc/eip197.loading`。
+自动加载后必须完成模式回读和自检才能清除标记。旧备份缺少该标记时无法还原历史加载失败信息。
 全新安装保留软件模式。r8 仅有临时状态，升级插件后需重新应用一次偏好。
 若自动加载期间意外断电，下一次启动暂停自动加载，请核对日志并在页面重新应用模式。
-手动恢复可执行 `/etc/init.d/eip197 boot`，不会重启代理或卸载驱动。
+手动执行 `/etc/init.d/eip197 boot` 同样受该标记保护，只提交后台请求。请在页面核对实际结果。
 原有模块已经加载但没有受管接口时只能查看状态。不要热卸载网络驱动。
 自检失败或模块加载失败后请检查内核日志，切勿在无人值守时尝试。
 驱动加载可能中断通信，软件回退无法处理内核崩溃、启动失败或硬件总线锁死。
@@ -84,7 +104,11 @@ EIP 优先策略下，Go 先读完握手时缓存的 TLS 记录，再尝试在�
 硬件优先须先确认加载配套驱动并自检成功。专用接口支持 16384 字节和 1 字节内层类型。
 切回 Go 仅作用于新连接，现有受管硬件请求可通过顶部软件模式切回 CPU。
 
+在硬件吞吐、加速模式和各应用的 ⓘ 上悬停或点按，可查看最近接收时间、驱动读数及保存的策略。
+
 ## 升级核验
+
+下方测试脚本随独立验证资料保留。将 TEST_DIR 设为已解压的 eip/tests 目录。
 
 本目录的 `sing-box/mtk-trojan.mk` 和 `sing-box/mtk-trojan.patch` 是固件及 SDK
 共用的构建文件。二者随源码维护，更新时需一起核对。安装 LuCI 应用不会改写在用核心。
@@ -103,7 +127,7 @@ BPI-R4 Wi-Fi 7 的 `immortalwrt/MTK/defconfig` 采用 filogic_a73，当前未选
 不需要改写 feeds。请勿在 PassWall 内单独更新为未打补丁的核心。
 
 1. 在 PassWall 选择 sing-box 类型的 Trojan 节点，使用 `/usr/bin/sing-box`，关闭多路复用。
-2. 在 LuCI 的 MTK → EIP-197 选择硬件优先，首次加载前确认有本地恢复手段。自检通过后在「PassWall · Trojan 加速」选择「EIP-197 优先」并应用。
+2. 在 LuCI 的 MTK → EIP-197 选择硬件优先，首次加载前确认有本地恢复手段。自检通过后在「应用加速 → PassWall → Trojan」选择「EIP-197 优先」并应用。
 3. 新建连接并检查下表。调试日志中的 installed=true 代表内核接受了接收设置。对比传输前后的 TLS 硬件完成记录与字节，同时检查认证失败数和传输内容。计数覆盖全机。
 4. 恢复时先选择「Go 原生」，再按需切回「软件模式」。连接池中的现有会话可能持续到断开。
 
@@ -144,7 +168,7 @@ make -j8
 
 ```sh
 CORE=$(pwd)/sing-box
-TEST=package/mtk/applications/luci-app-eip197/tests/bench-passwall-arm64.py
+TEST="$TEST_DIR"/bench-passwall-arm64.py
 unshare -Ur python3 "$TEST" "$CORE" --round 1 > round1.csv &&
 unshare -Ur python3 "$TEST" "$CORE" --round 2 > round2.csv
 ```
@@ -157,10 +181,10 @@ Mbps 为已校验应用数据量除以墙钟时间，包含每次请求的往返
 
 普通 filogic BPI-R4 的 PassWall 配置默认编入 Vision 支持，运行时默认关闭外层加速。
 仅适配本仓库的完整版 sing-box 1.14.10 和锁定的 sing-vmess 版本。构建时在软件包目录内创建私有副本，保留共享 Go 缓存原样。
-可用 `MTK_VISION=n` 关闭编译选项。OpenClash 使用的 Mihomo 和 Xray 均未接入本补丁。
+可用 `MTK_VISION=n` 关闭编译选项。此项仅适用 sing-box。OpenClash 配套核心的选项见下节。
 
 1. 在 PassWall 选择 sing-box、VLESS、TCP、`xtls-rprx-vision`。使用已验证的标准 TLS、uTLS 或 REALITY，保持证书或 REALITY 身份验证。允许无转接或实际出口为 direct。关闭复用、传输封装、手动 kTLS、分片、伪装和 ECH。
-2. 在 LuCI 的 MTK → EIP-197 查看「检查核心」返回的 Vision 标记数量。硬件优先通过自检后，在「PassWall · Vision 外层 TLS」选择「仅接收」或「接收和发送」。每次应用只影响新连接。切至软件模式会暂停新接管，保留已保存选择。恢复硬件优先后需重新应用 Vision，或在硬件模式启动时恢复。
+2. 在 LuCI 的 MTK → EIP-197 查看「检查核心」返回的 Vision 标记数量。硬件优先通过自检后，在「应用加速 → PassWall → Vision」选择「仅接收」或「接收和发送」。每次应用只影响新连接。切至软件模式会暂停新接管，保留已保存选择。恢复硬件优先后需重新应用 Vision，或在硬件模式启动时恢复。
 3. 观察新连接。只有收到 PaddingEnd、用 Go 继续接收至少 16 KiB、缓冲区排空并匹配 TLS 1.3 AES-GCM，才尝试使用配套内核的接收接口。发送需要先成功接管接收，在本方向填充结束后的下一次外层写入尝试。纯上传或短连接可能始终由 Go 处理。安装失败时保留该方向的软件路径。接管后的错误不重发，遇到当前内核不支持的 KeyUpdate 将断开。
 4. PaddingDirect 后转入直通的方向只统计原始流量，继续保留内层 TLS。HTTPS 大流量主要增长直通计数属于正常情况。可用独立的普通 TCP 长连接验证外层路径。恢复时选择「关闭外层加速」并新建连接。
 
@@ -171,7 +195,7 @@ Mbps 为已校验应用数据量除以墙钟时间，包含每次请求的往返
 在没有 MTK 私有接口的 Linux 主机运行，沿用上面的 CORE 设置。测试端、证书、REALITY 握手目标和策略文件均在本机临时环境内。
 
 ```sh
-TEST=package/mtk/applications/luci-app-eip197/tests/bench-vision-arm64.py
+TEST="$TEST_DIR"/bench-vision-arm64.py
 unshare -Ur python3 "$TEST" "$CORE" --round 1 --repeats 8 > vision-1.csv &&
 unshare -Ur python3 "$TEST" "$CORE" --round 2 --repeats 8 > vision-2.csv
 ```
@@ -193,7 +217,7 @@ make -j8
 ```
 
 - 在 OpenClash 选择 Meta。常规核心为 `/etc/openclash/core/clash_meta`，小闪存模式可能迁移到 `/tmp/etc/openclash/core/clash_meta`。软件包安装到常规路径。保留旧配置升级、在线更新核心、切换 Smart 或 Oix 都可能替换加速版。请备份原核心并核对 `-v` 输出中的 v1.19.35-mtk1。
-- 在 LuCI 的 MTK → EIP-197 → OpenClash · Mihomo 选择「检查 Mihomo」。会同时检查已安装文件和运行中的核心，全都含策略与统计标记才允许启用。检查有 512 个进程、4 个不同文件、总计 192 MiB 和两秒的限制。标记只表明具备功能。
+- 在 LuCI 的 MTK → EIP-197 → 应用加速 → OpenClash 选择「检查 Mihomo」。会同时检查已安装文件和运行中的核心，全都含策略与统计标记才允许启用。检查有 512 个进程、4 个不同文件、总计 192 MiB 和两秒的限制。标记只表明具备功能。
 - 先确认驱动自检通过、硬件优先和相应接口就绪。Trojan 和 Vision 各自可选关闭、仅接收、接收和发送，默认都关闭。点击「应用 OpenClash」后新建连接。gRPC 复用现有 HTTP/2 连接时仍用旧策略。切回软件模式会暂停新接管，重新选择硬件优先后请再次应用。已保存的选择在硬件模式启动时恢复。关闭无需就绪的驱动或兼容核心。
 - 不要关闭证书校验。使用 TCP 直连节点、TLS 1.3 AES-GCM，关闭代理链、附加加密、ECH 和特殊 TLS 包装。WebSocket 使用 HTTP/1.1，关闭 Early Data 和 HTTP Upgrade 伪装。gRPC 需要协商 h2。Vision 使用 VLESS TCP 和 xtls-rprx-vision，支持标准 TLS、uTLS 与 REALITY。
 
@@ -214,14 +238,14 @@ make -j8
 Linux 主机需要用户命名空间、qemu-aarch64-static、Python 3、OpenSSL、ARM64 加速版 Mihomo 与主机原生 sing-box 1.14.10 测试端。将 CORE 和 PEER 分别设为二者的路径。仅在没有 MTK 私有接口的模拟机使用下列命令。
 
 ```sh
-TEST=package/mtk/applications/luci-app-eip197/tests/bench-mihomo-arm64.py
+TEST="$TEST_DIR"/bench-mihomo-arm64.py
 unshare -Ur python3 "$TEST" "$CORE" "$PEER" --round 1 > mihomo-1.csv &&
 unshare -Ur python3 "$TEST" "$CORE" "$PEER" --round 2 > mihomo-2.csv
 ```
 
 每轮独立生成测试证书和本地节点，三种策略各启动一个新核心。第二轮反转策略、传输、内层和方向顺序，Trojan 额外使用 Chrome uTLS 指纹。每轮 108 组，每连接每方向预热后逐块校验 8 MiB 应用数据。单连接、四连接、上传、下载分别测量。窗口不含握手和预热。安装失败通常在预热阶段出现，预热计数输出到标准错误。CPU 秒只统计 Mihomo 对应的 QEMU 进程。测试要求内容校验、分路径计数、服务端处理和退出码均正常。
 
-## r26 · PassWall Xray 与可选 WAN 队列管理
+## r29 · PassWall Xray 与可选 WAN 队列管理
 
 适用 BPI-R4 MT7988 + MT7990。使用仓库的 PassWall 片段会同时选择 sing-box 和 Xray。OpenClash 和 SQM 片段可以分别叠加。先在独立构建目录备份原配置。
 
